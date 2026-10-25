@@ -17,20 +17,22 @@ rsync -a --exclude .git "$ROOT"/ "$T/src/"
 git -C "$T/src" init -q && git -C "$T/src" add -A
 git -C "$T/src" -c user.name=t -c user.email=t@t commit -qm test
 
-mkbin nodeps brew jq node claude; stub_brew nodeps
-mkbin withdeps brew claude; stub_brew withdeps
+mkbin nodeps brew jq node claude copilot; stub_brew nodeps
+mkbin withdeps brew claude copilot; stub_brew withdeps
 mkdir -p "$T/nobrew"; for f in sh git; do ln -s "$(command -v $f)" "$T/nobrew/$f"; done
 
 # run <home> <bindir> <feeder-fn> [VAR=val ...]: install.sh in a pty, keystrokes from the feeder
 run() {
-  local home="$T/$1" bin="$T/$2" feed="$3"; shift 3
+  local name="$1" home="$T/$1" bin="$T/$2" feed="$3"; shift 3
   mkdir -p "$home"
   local cmd=(env -i HOME="$home" PATH="$bin" TERM=xterm SHELL=/bin/zsh MMM_REPO="$T/src" "$@" sh "$T/src/install.sh")
-  if script -q /dev/null true 2>/dev/null; then  # BSD/macOS: script [-q] file cmd...
-    "$feed" | script -q "$home/typescript" "${cmd[@]}" >/dev/null 2>&1 || true
+  # probe the flavor by name, not by running it: a trial run needs a tty on stdin and failed intermittently, picking the wrong branch
+  if ! script --version 2>&1 | grep -q util-linux; then  # BSD/macOS: script [-q] file cmd...
+    "$feed" | script -q "$home/typescript" "${cmd[@]}" >/dev/null 2>"$home/script.err" || true
   else                                          # util-linux: script -qec "cmd" file
-    "$feed" | script -qec "$(printf '%q ' "${cmd[@]}")" "$home/typescript" >/dev/null 2>&1 || true
+    "$feed" | script -qec "$(printf '%q ' "${cmd[@]}")" "$home/typescript" >/dev/null 2>"$home/script.err" || true
   fi
+  [ -f "$home/typescript" ] || { echo "run $name: script made no typescript: $(cat "$home/script.err")" >&2; return 1; }
   tr -d '\r' < "$home/typescript" > "$home/out"
 }
 S() { sleep "$1"; }
@@ -43,8 +45,8 @@ check "says Homebrew is required" 'grep -q "Homebrew required" "$T/h0/out"'
 check "nothing cloned" '[ ! -e "$T/h0/mmm" ]'
 
 echo "-- keyboard: Required rows stay ticked; a plugin whose dep is unticked is skipped --"
-# rows: 1 git 2 jq 3 node 4 python3 5 rsync 6 rg 7 7z 8 claude 9 oh-my-claudecode 10 ponytail 11 caveman
-feed_keys() { S 1; printf '\n'; S 1; printf 'j '; S .5; printf 'j '; S .5; printf 'jjjjj '; S .5; printf 'j '; S .5; printf 'k '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
+# rows: 1 git 2 jq 3 node 4 python3 5 rsync 6 rg 7 7z 8 claude 9 copilot 10 oh-my-claudecode 11 ponytail 12 caveman
+feed_keys() { S 1; printf '\n'; S 1; printf 'j '; S .5; printf 'j '; S .5; printf 'jjjjj '; S .5; printf 'jj '; S .5; printf 'kk '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
 run h1 nodeps feed_keys
 check "space on jq/node can't untick them" 'grep -qx "brew install jq node" "$T/h1/brew.log"'
 check "unticked claude not installed" '! grep -q "cask" "$T/h1/brew.log"'
@@ -53,11 +55,11 @@ check "plugins drawn dim before deps are chosen" 'grep -aqF "$(printf "\033[2m")
 check "cloned" '[ -x "$T/h1/mmm/bin/mmm" ]'
 
 echo "-- mouse: click a dim plugin (no-op), claude, the plugin; keys for another --"
-# screen lines: title 1, Required 3, rows 4-9, Optional 11, 7z 12, claude 13, Plugins 15, omc 16
-feed_mouse() { S 1; printf '\n'; S 1; printf '\033[<0;5;16M\033[<0;5;16m'; S .5; printf '\033[<0;5;13M\033[<0;5;13m'; S .5; printf '\033[<0;5;16M\033[<0;5;16m'; S .5; printf 'jj '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
+# screen lines: title 1, Required 3, rows 4-9, Optional 11, 7z 12, claude 13, copilot 14, Plugins 16, omc 17
+feed_mouse() { S 1; printf '\n'; S 1; printf '\033[<0;5;17M\033[<0;5;17m'; S .5; printf '\033[<0;5;13M\033[<0;5;13m'; S .5; printf '\033[<0;5;14M\033[<0;5;14m'; S .5; printf '\033[<0;5;17M\033[<0;5;17m'; S .5; printf 'jj '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
 run h2 nodeps feed_mouse
 check "brew gets missing jq + node in one call" 'grep -qx "brew install jq node" "$T/h2/brew.log"'
-check "click selected claude" 'grep -qx "brew install --cask claude-code" "$T/h2/brew.log"'
+check "click selected claude and copilot, one cask call" 'grep -qx "brew install --cask claude-code copilot-cli" "$T/h2/brew.log"'
 check "click selected oh-my-claudecode" 'grep -q "install oh-my-claudecode@omc" "$T/h2/out"'
 check "keys selected caveman" 'grep -q "install caveman@claude-code-skills" "$T/h2/out"'
 check "ponytail left alone" '! grep -q "install ponytail@" "$T/h2/out"'
@@ -68,6 +70,32 @@ run h3 nodeps feed_none MMM_NONINTERACTIVE=1
 check "warns about jq and node" 'grep -q "'"'"'jq'"'"' not found" "$T/h3/out" && grep -q "'"'"'node'"'"' not found" "$T/h3/out"'
 check "no brew calls" '[ ! -s "$T/h3/brew.log" ]'
 check "still installs" '[ -x "$T/h3/mmm/bin/mmm" ]'
+
+echo "-- CLAUDE.md: a stale mmm block is refreshed in place, user lines kept --"
+H7="$T/h7"; mkdir -p "$H7/.claude"
+printf 'mine before\n# >>> mmm >>>\nstale line\n# <<< mmm <<<\nmine after\n' > "$H7/.claude/CLAUDE.md"
+for _ in 1 2; do  # twice: a re-run must not duplicate or grow anything
+  env -i HOME="$H7" PATH="$T/withdeps" SHELL=/bin/zsh MMM_REPO="$T/src" MMM_NONINTERACTIVE=1 sh "$T/src/install.sh" >/dev/null 2>&1 </dev/null || true
+done
+check "stale block replaced" '! grep -q "stale line" "$H7/.claude/CLAUDE.md"'
+check "global preferences imported" 'grep -qx "  @~/.omc/wiki/memory/MEMORY.md" "$H7/.claude/CLAUDE.md"'
+check "user lines kept" 'grep -qx "mine before" "$H7/.claude/CLAUDE.md" && grep -qx "mine after" "$H7/.claude/CLAUDE.md"'
+check "exactly one block" '[ "$(grep -c "^# >>> mmm >>>$" "$H7/.claude/CLAUDE.md")" = 1 ]'
+check "no ~/.copilot, nothing created" '[ ! -e "$H7/.copilot" ]'
+mkdir -p "$H7/.copilot" "$H7/.claude/plugins/cache/ponytail/ponytail/4.9.0/skills/ponytail" "$H7/.claude/plugins/cache/ponytail/ponytail/4.10.0/skills/ponytail"
+touch -t 202001010000 "$H7/.claude/plugins/cache/ponytail/ponytail/4.9.0/skills/ponytail"
+env -i HOME="$H7" PATH="$T/withdeps" SHELL=/bin/zsh MMM_REPO="$T/src" MMM_NONINTERACTIVE=1 sh "$T/src/install.sh" >/dev/null 2>&1 </dev/null || true
+check "~/.copilot present: install links global instructions" '[ -L "$H7/.copilot/copilot-instructions.md" ] && grep -q "mmm q" "$H7/.copilot/copilot-instructions.md"'
+check "newest ponytail skill version linked for copilot" '[ "$(readlink "$H7/.copilot/skills/ponytail")" = "$H7/.claude/plugins/cache/ponytail/ponytail/4.10.0/skills/ponytail" ]'
+LC() { HOME="$H7" PATH="$T/withdeps" "$ROOT/bin/mmm" link-copilot 2>&1; }
+ln -sfn /nowhere/mine "$H7/.copilot/skills/ponytail"
+check "a user's own skill link is warned about, not re-pointed" 'LC | grep -q "ponytail is not an mmm link" && [ "$(readlink "$H7/.copilot/skills/ponytail")" = /nowhere/mine ]'
+rm "$H7/.copilot/skills/ponytail"; LC >/dev/null
+rm -rf "$H7/.claude/plugins/cache"; LC >/dev/null
+check "uninstalled plugin: its dangling skill link is removed" '[ ! -L "$H7/.copilot/skills/ponytail" ]'
+mkbin nopy python3
+H8="$T/h8"; mkdir -p "$H8/.copilot"
+check "install survives python3 missing: warns, exits 0" 'env -i HOME="$H8" PATH="$T/nopy" SHELL=/bin/zsh MMM_REPO="$T/src" MMM_NONINTERACTIVE=1 sh "$T/src/install.sh" >"$H8/out" 2>&1 </dev/null && grep -q "Copilot linking failed" "$H8/out"'
 
 echo "-- seed archive: unpack + link global, present project, hint for absent one --"
 H="$T/h4"; mkdir -p "$H/code/proj" "$T/store/global" "$T/store/projects/proj" "$T/store/projects/gone"
@@ -91,10 +119,17 @@ check "doctor clear" 'PATH="$T/withdeps" HOME="$H" "$H/mmm/bin/mmm" doctor 2>&1 
 echo "-- unpack merges into an existing registry instead of replacing it --"
 M="$T/h5"; mkdir -p "$M/.mmm"
 printf '{"searchRoots":["~/code"],"projects":{"mine":{"remote":"https://example.com/mine.git","pathHint":"/nowhere/mine"}}}\n' > "$M/.mmm/registry.json"
-printf 'test\n' | HOME="$M" PATH="$T/withdeps" "$ROOT/bin/mmm" unpack "$H/seed.7z" > "$M/out" 2>&1 || true
+HOME="$M" PATH="$T/withdeps" MMM_PASSWORD=test "$ROOT/bin/mmm" unpack "$H/seed.7z" < /dev/null > "$M/out" 2>&1 || true
 check "local project kept" 'jq -e ".projects.mine" "$M/.mmm/registry.json" >/dev/null'
 check "archive projects added" 'jq -e ".projects.proj and .projects.gone" "$M/.mmm/registry.json" >/dev/null'
 check "searchRoots kept" '[ "$(jq -r ".searchRoots[0]" "$M/.mmm/registry.json")" = "~/code" ]'
+check "no ~/.copilot, nothing created" '[ ! -e "$M/.copilot" ]'
+mkdir -p "$M/.copilot"
+HOME="$M" PATH="$T/withdeps" MMM_PASSWORD=test "$ROOT/bin/mmm" unpack "$H/seed.7z" < /dev/null > "$M/out" 2>&1 || true
+check "~/.copilot present: global instructions linked" '[ -L "$M/.copilot/copilot-instructions.md" ] && grep -q "mmm q" "$M/.copilot/copilot-instructions.md"'
+rm "$M/.copilot/copilot-instructions.md"; echo mine > "$M/.copilot/copilot-instructions.md"
+HOME="$M" PATH="$T/withdeps" MMM_PASSWORD=test "$ROOT/bin/mmm" unpack "$H/seed.7z" < /dev/null > "$M/out" 2>&1 || true
+check "a hand-written copilot file is left alone" '[ "$(cat "$M/.copilot/copilot-instructions.md")" = mine ] && grep -q "copilot: WARN" "$M/out"'
 
 echo "-- domain delivery: a real 'mmm pack --domain' archive, unpacked through the installer --"
 # hand-built store (like the seed archive above), but shaped as a delivery: a rootless domain
@@ -114,12 +149,12 @@ H6="$T/h6"; mkdir -p "$H6"
 # a throwaway HOME for the pack step itself: cmd_status's global check compares against the real
 # $HOME/.omc/wiki, not MMM_HOME-relative, so packing from the ambient dev HOME would pick up
 # whatever's really linked there instead of this hand-built store
-HOME="$T/store2home" MMM_HOME="$S2" "$ROOT/bin/mmm" pack --domain delivery-test --out "$H6/domain-seed.7z" < /dev/null \
+HOME="$T/store2home" MMM_HOME="$S2" MMM_PASSWORD=test "$ROOT/bin/mmm" pack --domain delivery-test --out "$H6/domain-seed.7z" < /dev/null \
   > "$S2/pack.out" 2>&1 || { cat "$S2/pack.out"; echo "FAIL: mmm pack --domain (setup)"; fail=1; }
 check "pack wrote a real archive" '[ -s "$H6/domain-seed.7z" ]'
 
-# same feeder shape as feed_seed above, empty password instead of 'test' (packed with none)
-feed_domain_seed() { S 1; printf '~/domain-seed.7z\n'; S 1; printf '\n'; S 3; printf 'n\n'; S 4; printf '\n'; S 6; }
+# an explicit password: an empty one makes 7z prompt on the controlling tty and hang
+feed_domain_seed() { S 1; printf '~/domain-seed.7z\n'; S 1; printf '\n'; S 3; printf 'n\n'; S 4; printf 'test\n'; S 6; }
 run h6 withdeps feed_domain_seed
 check "domain page landed in the store" '[ -f "$H6/.mmm/domains/delivery-test/note.md" ]'
 check "member project registered" 'jq -e ".projects.member" "$H6/.mmm/registry.json" >/dev/null'

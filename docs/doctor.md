@@ -3,7 +3,7 @@
 **The goal, stated once:** doctor answers *"is the store structurally sound and safe to hand
 off?"* — never *"is the knowledge any good?"* It's a structural and safety linter, not an
 editor. It auto-repairs exactly one thing (a missing git-ignore entry); everything else is
-read-only reporting. `mmm pack` runs it first and refuses to produce an archive if it fails.
+read-only reporting. `mmm pack` runs it first and refuses to produce an archive if it fails. For a scoped pack (`--project`, `--domain`, `--global`) it also fails on any `[[link]]` from a shipped page to a page in a tier that does not ship, since that link would dangle for the receiver.
 
 | Does | Does **not** |
 |---|---|

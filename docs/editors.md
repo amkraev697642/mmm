@@ -27,6 +27,12 @@ Every `mmm` subcommand except `ask`/`import` (which need the `claude` CLI) works
 Claude Code installation on the machine at all — `init`'s optional `/init` doc-seed step
 skips itself with a warning instead of failing if `claude` isn't on PATH.
 
+## GitHub Copilot CLI
+
+If `~/.copilot` exists, `mmm unpack`/`pull` symlink `integrations/copilot-instructions.md` to
+`~/.copilot/copilot-instructions.md`: use each repo's `CLAUDE.md`, read the global preferences,
+`mmm q` before re-deriving, capture findings. A file already there is left alone with a warning.
+
 ## What's NOT required
 
 Neither editor's own AI features, nor oh-my-claudecode/ponytail/caveman, are dependencies of

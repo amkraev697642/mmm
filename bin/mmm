@@ -2,12 +2,13 @@
 # mmm — canonical wiki store, symlinked into each project's .omc/wiki. See ~/mmm/README.md.
 set -euo pipefail
 
-MMM_VERSION="0.0.4 build 290926"
+MMM_VERSION="0.0.4 build 261026"
 MMM_HOME="${MMM_HOME:-$HOME/.mmm}"  # private data. ~/mmm (no dot) is the tool itself — bin/, README, .git
 MMM_SELF="${BASH_SOURCE[0]}"
 [ -L "$MMM_SELF" ] && MMM_SELF="$(readlink "$MMM_SELF")"  # one hop is all we ever create
 MMM_BIN="$(cd "$(dirname "$MMM_SELF")" && pwd)"
 REGISTRY="$MMM_HOME/registry.json"
+trap 'rm -f "${TMPDIR:-/tmp}/mmm-repos.$$"' EXIT
 
 die() { echo "mmm: $*" >&2; exit 1; }
 
@@ -60,7 +61,8 @@ if [ ! -d "$MMM_HOME/.git" ] && command -v git >/dev/null 2>&1; then
   echo "mmm: $MMM_HOME is now a local git repo (history only, no remote) — see 'mmm git log'"
 fi
 
-realpath_of() { python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$1"; }
+# realpath(1) is ~30x cheaper than starting python; it only exists on macOS 13+ and Linux, so python stays as the fallback
+realpath_of() { realpath "$1" 2>/dev/null || python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$1"; }
 expand_tilde() { printf '%s' "${1/#\~/$HOME}"; }
 # rewrites the registry in place with a jq program: options first, program last
 reg_edit() { local tmp; tmp=$(mktemp); jq "$@" "$REGISTRY" > "$tmp" && mv "$tmp" "$REGISTRY"; }
@@ -114,26 +116,40 @@ ensure_ignored() {
 # --- registry-backed project path resolution ---------------------------------
 resolve_path() {
   local key="$1" remote hint origin
-  remote=$(jq -r --arg k "$key" '.projects[$k].remote // empty' "$REGISTRY")
+  IFS=$'\t' read -r remote hint < <(jq -r --arg k "$key" '.projects[$k] | [.remote // "", .pathHint // ""] | @tsv' "$REGISTRY")
   [ -n "$remote" ] || return 1
-  hint=$(jq -r --arg k "$key" '.projects[$k].pathHint // empty' "$REGISTRY")
   hint=$(expand_tilde "$hint")
   if [ -n "$hint" ] && git -C "$hint" rev-parse --git-dir >/dev/null 2>&1; then
     origin=$(git -C "$hint" remote get-url origin 2>/dev/null || true)
     if [ "$(remote_id "$origin")" = "$(remote_id "$remote")" ]; then echo "$hint"; return 0; fi
   fi
-  local root
-  while IFS= read -r root; do
-    root=$(expand_tilde "$root")
-    [ -d "$root" ] || continue
-    local gitdir repo
-    while IFS= read -r gitdir; do
-      repo="${gitdir%/.git}"
-      origin=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
-      if [ "$(remote_id "$origin")" = "$(remote_id "$remote")" ]; then echo "$repo"; return 0; fi
-    done < <(find "$root" -maxdepth 5 -type d -name .git 2>/dev/null)
-  done < <(jq -r '(.searchRoots // []) + ([.domains // {} | .[] | .root] | map(select(.))) | .[]' "$REGISTRY")
+  local want line; want=$(remote_id "$remote")
+  while IFS=$'\t' read -r id repo; do
+    if [ "$id" = "$want" ]; then echo "$repo"; return 0; fi
+  done < <(repo_index)
   return 1
+}
+
+# remote_id<TAB>path of every checkout under the search/domain roots. Absent projects used to
+# rescan every root and fork git per repo on each call, and doctor calls resolve_path in four
+# loops (60s+ with a dozen absent projects); the file is per-process ($$ is the main shell's pid
+# inside $(...) too), removed by the EXIT trap, so one run pays for one scan.
+repo_index() {
+  local f="${TMPDIR:-/tmp}/mmm-repos.$$"
+  if [ ! -f "$f" ]; then
+    local root gitdir repo tmp; tmp=$(mktemp)  # bash 3.2 has no $BASHPID
+    { while IFS= read -r root; do
+        root=$(expand_tilde "$root")
+        [ -d "$root" ] || continue
+        # node_modules/.omc hold nested clones nobody registered
+        while IFS= read -r gitdir; do
+          repo="${gitdir%/.git}"
+          printf '%s\t%s\n' "$(remote_id "$(git -C "$repo" remote get-url origin 2>/dev/null || true)")" "$repo"
+        done < <(find "$root" -maxdepth 5 \( -name node_modules -o -name .omc \) -prune -o -type d -name .git -print 2>/dev/null)
+      done < <(jq -r '(.searchRoots // []) + ([.domains // {} | .[] | .root] | map(select(.))) | .[]' "$REGISTRY"); } | sort -u > "$tmp"
+    mv "$tmp" "$f"
+  fi
+  cat "$f"
 }
 
 # --- status --------------------------------------------------------------
@@ -246,6 +262,8 @@ EOF
 link_claude_md() {
   local key="$1" root="$2" name="${3:-CLAUDE.md}"
   local repo_copy="$2/$name" store_copy="$MMM_HOME/projects/$1/$name"
+  # registry flag: the repo's own CLAUDE.md is the team's, committed on purpose
+  if [ "$name" = CLAUDE.md ] && [ "$(jq -r --arg k "$key" '.projects[$k].committedClaudeMd // false' "$REGISTRY")" = true ]; then return 0; fi
   # a tracked file ignores exclude rules, and untracking it rewrites a shared repo -- never automatic
   if git -C "$root" ls-files --error-unmatch "$name" >/dev/null 2>&1; then
     [ "$name" = CLAUDE.md ] && echo "  $key: WARN CLAUDE.md is tracked by git — run 'git -C $root rm --cached CLAUDE.md', commit, then re-run 'mmm rebalance'"
@@ -454,6 +472,8 @@ cmd_init() {
   if [ -z "$key" ]; then
     is_under_tmp "$path" && die "refusing to register '$path' as a new project — it's under the OS tmp dir ($TMPROOT), which looks like an ephemeral worktree/clone, not a permanent checkout. If it really is permanent, move it out of tmp first."
     key=$(basename "$path")
+    # same name, different remote: overwriting would drop the entry's domains and hand this repo the other's wiki
+    jq -e --arg k "$key" '.projects[$k]' "$REGISTRY" >/dev/null 2>&1 && die "'$key' is already registered with remote $(jq -r --arg k "$key" '.projects[$k].remote' "$REGISTRY"), not $origin -- if the repo moved, fix its remote in ~/.mmm/registry.json; if it's a different repo, rename its folder"
     echo "mmm: registering new project '$key' (remote $origin)"
     reg_edit --arg k "$key" --arg r "$origin" --arg p "$path" '.projects[$k] = {remote: $r, pathHint: $p}'
   else
@@ -483,6 +503,11 @@ cmd_init() {
     local dj; dj=$(printf '%s\n' "${domains[@]}" | jq -R . | jq -s 'unique')
     reg_edit --arg k "$key" --argjson add "$dj" '.projects[$k].domains = ((.projects[$k].domains // []) + $add | unique)'
     echo "mmm: '$key' is a member of domain(s): $(IFS=,; echo "${domains[*]}")"
+  else
+    # an ssh host alias (amtrak.github.com) never equals a domain's real-host source, so the repo silently misses its domain and identity
+    case "${ho%%/*}" in *.github.com|*.gitlab.com|*.bitbucket.org)
+      echo "mmm: WARN '$ho' looks like an ssh host alias and matches no domain -- add it to a domain's sources (mmm init --domain <d> --from $ho) if '$key' belongs to one" >&2 ;;
+    esac
   fi
   apply_identity "$key" "$path"
   if [ -n "${MMM_TOUCHED:-}" ]; then echo "$path" >> "$MMM_TOUCHED"; fi
@@ -676,22 +701,25 @@ cmd_doctor() {
 # --- pack / unpack -----------------------------------------------------------
 cmd_pack() {
   need 7z jq git
-  local projects="" out="" no_global=0 domain_list=""
+  local projects="" out="" no_global=0 domain_list="" global_only=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --project) projects="$2"; shift 2 ;;
       --domain) domain_list="$2"; shift 2 ;;
       --out) out="$2"; shift 2 ;;
       --no-global) no_global=1; shift ;;
+      --global) global_only=1; shift ;;
       *) die "unknown pack option: $1" ;;
     esac
   done
+  if [ "$global_only" = 1 ] && [ -n "$projects$domain_list" -o "$no_global" = 1 ]; then die "--global ships only global: it can't combine with --project, --domain or --no-global"; fi
   snapshot "mmm: before pack"
   cmd_rebalance  # before doctor, so a CLAUDE.md that slipped back into a repo is in the store when it is archived
 
   local domains_arr=()
   if [ -n "$domain_list" ]; then
     IFS=',' read -ra domains_arr <<< "$domain_list"
+    local d0; for d0 in "${domains_arr[@]}"; do jq -e --arg d "$d0" '.domains[$d]' "$REGISTRY" >/dev/null 2>&1 || die "unknown domain: $d0"; done
     local dj0; dj0=$(printf '%s\n' "${domains_arr[@]}" | jq -R . | jq -s .)
     # --domain implies its member projects, unless --project narrowed that further already
     [ -n "$projects" ] || projects=$(jq -r --argjson doms "$dj0" \
@@ -700,16 +728,20 @@ cmd_pack() {
   fi
 
   echo "mmm: running doctor before packing..."
-  # unscoped (plain `mmm pack`, no --project/--domain): full battery over the whole store, same
-  # as `mmm doctor`. Scoped: link resolution still checks the WHOLE tree (pages legitimately
-  # cross-link between tiers), but FAIL/WARN reporting is limited to the tiers being shipped, so
-  # e.g. an unrelated project's stale page can't block packing a different one.
+  # scoped: FAIL/WARN only for shipped tiers; links still resolve whole-tree
   local doctor_scope="$projects"
   [ -n "$domain_list" ] && doctor_scope="${doctor_scope:+$doctor_scope,}$domain_list"
-  cmd_doctor "$doctor_scope"  # its own "ISSUES FOUND" exits 1 and stops pack here
+  [ "$global_only" = 0 ] || doctor_scope=global
+  # tiers that ship, for the links-must-resolve-inside-the-archive check; a full pack ships everything, so nothing can dangle
+  local shipped=""
+  if [ "$global_only" = 1 ]; then shipped=global
+  elif [ -n "$projects$domain_list" ]; then
+    [ "$no_global" = 1 ] || shipped=global
+    shipped="${shipped:+$shipped,}${doctor_scope}"
+  fi
+  MMM_DOCTOR_SHIPPED="$shipped" cmd_doctor "$doctor_scope"  # its own "ISSUES FOUND" exits 1 and stops pack here
   [ -n "$out" ] || out="mmm-$(date +%Y%m%d).7z"
-  # 7z runs from inside $MMM_HOME below, so a relative --out would land in the store itself
-  # (and get swept into the next pack) instead of where the user ran the command
+  # 7z runs inside $MMM_HOME; a relative --out would land in the store
   case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
   # bin/ lives in ~/mmm (the tool), not ~/.mmm (the data) — reinstall the tool separately
   local args=()
@@ -723,7 +755,7 @@ cmd_pack() {
     done
   fi
 
-  # a --project/--domain archive that shipped the full registry would leak other projects' remotes and paths, and identity/roots/searchRoots mean nothing to a recipient; an unscoped pack is your own backup and keeps everything
+  # scoped archives get a trimmed registry: other projects' remotes/paths and per-machine identity must not leak
   local registry_src="$REGISTRY" registry_tmpdir="" key
   if [ -n "$projects" ]; then
     IFS=',' read -ra keys <<< "$projects"
@@ -731,28 +763,28 @@ cmd_pack() {
       [ -d "$MMM_HOME/projects/$key" ] || die "unknown/absent project: $key"
       args+=("projects/$key")
     done
-  elif [ -z "$domain_list" ]; then
+  elif [ -z "$domain_list" ] && [ "$global_only" = 0 ]; then
     [ -d "$MMM_HOME/projects" ] && args+=(projects)
     [ -d "$MMM_HOME/domains" ] && args+=(domains)
   fi
-  if [ -n "$projects$domain_list" ]; then
+  if [ -n "$projects$domain_list" ] || [ "$global_only" = 1 ]; then
     registry_tmpdir=$(mktemp -d); registry_src="$registry_tmpdir/registry.json"
     local csv='split(",") | map(select(. != ""))'
-    jq --argjson keys "$(jq -nc --arg s "$projects" "\$s | $csv")" --argjson doms "$(jq -nc --arg s "$domain_list" "\$s | $csv")" '
+    jq --argjson g "$([ "$global_only" = 1 ] && echo true || echo false)" --argjson keys "$(jq -nc --arg s "$projects" "\$s | $csv")" --argjson doms "$(jq -nc --arg s "$domain_list" "\$s | $csv")" '
       .projects |= with_entries(select(.key as $k | $keys | index($k) != null))
       | if ($doms | length) > 0 then
           .domains |= with_entries(select(.key as $k | $doms | index($k) != null))
           | .projects |= with_entries(.value.domains |= (if . then [.[] | select(. as $x | $doms | index($x) != null)] else . end))
         else . end
-      | del(.searchRoots, .identity) | .domains |= with_entries(.value |= del(.root, .identity))
+      | if $g then .domains = {} else . end
+      | del(.searchRoots, .identity) | .domains |= with_entries(.value |= del(.root, .identity)) | .projects |= with_entries(.value |= del(.pathHint))
     ' "$REGISTRY" > "$registry_src"
   fi
 
-  # -mhe=on (header encryption) is 7z-format-only; 7z rejects it with E_INVALIDARG for any
-  # other archive type, so a .zip --out just drops it and relies on -p's own zip encryption.
-  # -mem=AES256 is not a recognized switch on this p7zip build and made every `mmm pack` fail.
-  # MMM_PASSWORD (set by push) skips 7z's own prompt
+  # -mhe=on is 7z-only (E_INVALIDARG on other types); zip relies on -p. MMM_PASSWORD skips the prompt
   local enc_args=(-p"${MMM_PASSWORD:-}")
+  # runtime litter that agents and Finder scatter through the store (nested .omc/state, locks, .DS_Store) is not wiki content
+  enc_args+=(-xr'!.DS_Store' -xr'!.omc' -xr'!*.lock')
   case "$out" in *.7z|*.7Z) enc_args+=(-mhe=on) ;; esac
   ( cd "$MMM_HOME" && 7z a -mx=9 "${enc_args[@]}" "$out" "$registry_src" "${args[@]}" )
   [ -n "$registry_tmpdir" ] && rm -rf "$registry_tmpdir"
@@ -760,6 +792,36 @@ cmd_pack() {
 }
 
 # an archive is only useful once linked -- shared by unpack and pull
+# Copilot CLI has no import syntax, so its global instructions are the integration file itself, symlinked; a file Copilot (or the user) wrote there is left alone.
+link_copilot() {
+  [ -d "$HOME/.copilot" ] || command -v copilot >/dev/null 2>&1 || return 0
+  mkdir -p "$HOME/.copilot"
+  local dst="$HOME/.copilot/copilot-instructions.md" src="$MMM_BIN/../integrations/copilot-instructions.md"
+  if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+    echo "  copilot: WARN $dst is a regular file, not mmm's -- remove it and re-run to link $src"
+  else
+    ln -sfn "$src" "$dst"
+    echo "  copilot: global instructions linked ✓"
+  fi
+  # Copilot loads ~/.copilot/skills/<name>/SKILL.md natively and the format matches Claude's. The plugin cache path embeds the version, so the newest (by mtime: marketplace names and hash-named dirs make a version sort unreliable) is resolved here; re-running after a plugin upgrade re-points it.
+  local name skill cur dir="$HOME/.copilot/skills"
+  for name in ponytail caveman; do
+    skill=$(ls -dt "$HOME"/.claude/plugins/cache/*/"$name"/*/skills/"$name" 2>/dev/null | head -1 || true)  # no plugin installed: ls fails, and pipefail would end the run
+    cur="$dir/$name"
+    # only links into the plugin cache are ours to re-point or remove
+    if [ -e "$cur" ] || [ -L "$cur" ]; then
+      case "$(readlink "$cur" 2>/dev/null)" in
+        "$HOME"/.claude/plugins/cache/*) ;;
+        *) echo "  copilot: WARN $cur is not an mmm link, left alone"; continue ;;
+      esac
+    fi
+    if [ -z "$skill" ]; then rm -f "$cur"; continue; fi  # plugin uninstalled: don't leave a dangling link
+    mkdir -p "$dir" 2>/dev/null || { echo "  copilot: WARN $dir is not a directory, skills not linked"; return 0; }
+    ln -sfn "$skill" "$cur"
+    echo "  copilot: skill $name linked ✓"
+  done
+}
+
 link_all() {
   # cmd_init runs in subshells, so finished checkouts go in a file that keeps the project loop from re-initialising what a domain adopted
   local touched; touched=$(mktemp)
@@ -767,6 +829,7 @@ link_all() {
   # the init a receiver would otherwise piece together from the README. Subshells: one project's/domain's refusal mustn't stop the rest.
   echo "-- linking --"
   ( cmd_init --global ) || true
+  link_copilot
   local d
   for d in $(jq -r '.domains // {} | keys[]' "$REGISTRY"); do
     # --no-clone: unpack only links what's already on disk, same as the project loop below --
@@ -810,7 +873,7 @@ cmd_unpack() {
   mkdir -p "$into"
   [ "$into" = "$MMM_HOME" ] && snapshot "mmm: before unpack $(basename "$archive")"
   if [ "$into" != "$MMM_HOME" ]; then
-    7z x "$archive" -o"$into"
+    7z x ${MMM_PASSWORD:+-p"$MMM_PASSWORD"} "$archive" -o"$into"
     echo "mmm: unpacked into $into"
     return
   fi
@@ -819,7 +882,7 @@ cmd_unpack() {
   # registry: a fresh machine already has an empty one (first-run self-heal), an old machine has
   # projects the archive doesn't know about, so merge it (archive wins per key) instead
   local before; before=$(cat "$REGISTRY")
-  7z x -aoa "$archive" -o"$into"
+  7z x -aoa ${MMM_PASSWORD:+-p"$MMM_PASSWORD"} "$archive" -o"$into"
   reg_edit --argjson old "$before" '{searchRoots: (($old.searchRoots // []) + (.searchRoots // []) | unique),
       domains: (($old.domains // {}) * (.domains // {})),
       identity: (($old.identity // {}) + (.identity // {})),
@@ -1069,10 +1132,11 @@ usage:
                                       wiki, join projects one at a time with 'init <path> --domain'
   mmm identity                       check this repo's git name/email against its domain's (edit ~/.mmm/registry.json)
   mmm doctor                         full health check (links, index, secrets, git-ignore)
+  mmm link-copilot                   link the Copilot CLI instructions and ponytail/caveman skills (if installed)
   mmm rebalance                      move each project's CLAUDE.md and Claude Code auto memory into the
                                       store, leave symlinks behind (runs automatically before pack)
   mmm forget <key>                   drop a registered project (fixes a stale/absent entry)
-  mmm pack [--project k1,k2] [--domain d1,d2] [--out f] [--no-global]   encrypted archive of ~/.mmm
+  mmm pack [--global | --project k1,k2] [--domain d1,d2] [--out f] [--no-global]   encrypted archive of ~/.mmm
   mmm unpack <archive> [--into dir]  extract an archive, then link global + every project found here
   mmm push [url] [--password p]      pack, then push the encrypted archive to a git repo (url or $MMM_SYNC_URL, first time only)
   mmm pull [url] [--password p]      fetch that archive and 3-way merge it into ~/.mmm (conflicts: fix, commit)
@@ -1103,6 +1167,7 @@ case "$cmd" in
   doctor) cmd_doctor ;;
   identity) cmd_identity ;;
   rebalance) cmd_rebalance ;;
+  link-copilot) link_copilot ;;
   forget) [ $# -ge 1 ] || die "usage: mmm forget <key>"; cmd_forget "$@" ;;
   pack) cmd_pack "$@" ;;
   unpack) [ $# -ge 1 ] || die "usage: mmm unpack <archive>"; cmd_unpack "$@" ;;

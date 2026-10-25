@@ -12,4 +12,6 @@ as before; `mmm` only changes where the bytes physically live.
   notes dump. Follow `~/mmm/content-rules.md` (bite-sized, one topic, cross-linked).
 - **New project:** `mmm init <path>` links it in — idempotent, safe to re-run.
 - **Health check:** `mmm doctor` before handing off or packing.
+- **Global preferences — always apply:**
+  @~/.omc/wiki/memory/MEMORY.md
 # <<< mmm <<<

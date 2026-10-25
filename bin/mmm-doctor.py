@@ -48,6 +48,9 @@ PROJECT_PATHS = json.loads(os.environ.get("MMM_PROJECT_PATHS") or "{}")
 # only which pages' issues get reported/failed on is limited to this scope. Empty = everything,
 # same as plain `mmm doctor`.
 SCOPE = {s for s in os.environ.get("MMM_DOCTOR_SCOPE", "").split(",") if s}
+# pack only: tiers that ship in the archive. A [[link]] from a shipped page to a page in a tier that
+# doesn't ship resolves here (whole tree) but dangles on the receiving machine, where doctor fails on it.
+SHIPPED = {s for s in os.environ.get("MMM_DOCTOR_SHIPPED", "").split(",") if s}
 
 
 def check_sources(tier_name: str, fm, updated: str):
@@ -179,6 +182,17 @@ def main() -> int:
             for problem in check_sources(tier_name, fm, m.group(1) if m else ""):
                 unsourced.append((f, problem))
 
+    dangling_on_receiver = []
+    if SHIPPED:
+        shipped_slugs = {f.stem for t, f in all_pages if t in SHIPPED}
+        for tier_name, f in all_pages:
+            if tier_name not in SHIPPED or f.name == "log.md" or any(is_under(f, d) for d in EXEMPT_FROM_LINK_CHECK):
+                continue
+            for m in LINK_RE.finditer(texts[f]):
+                slug = m.group(1).strip()
+                if slug in slug_to_path and slug not in shipped_slugs:
+                    dangling_on_receiver.append((f, slug, next(t for t, g in all_pages if g == slug_to_path[slug])))
+
     checked = [f for t, f in all_pages if not SCOPE or t in SCOPE]
     if broken:
         fail = True
@@ -188,6 +202,15 @@ def main() -> int:
     else:
         scope_note = f", resolved against the full {len(all_pages)}-page tree" if SCOPE else ""
         print(f"PASS: all [[links]] resolve ({len(checked)} pages checked{scope_note})")
+
+    if SHIPPED:
+        if dangling_on_receiver:
+            fail = True
+            print("FAIL: [[links]] to pages that are not in this archive (they would dangle for the receiver):")
+            for f, slug, tier in dict.fromkeys(dangling_on_receiver):
+                print(f"  {f}: [[{slug}]] lives in '{tier}'")
+        else:
+            print("PASS: every [[link]] in the archive resolves inside the archive")
 
     if dangling_md_links:
         fail = True

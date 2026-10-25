@@ -46,7 +46,7 @@ row() {  # name formula kind note [marketplace-repo plugin-id]
   case "$1" in *-*) ;; *) eval "I_$1=$N" ;; esac
 }
 # command name and brew formula diverge for rg (ripgrep), 7z (p7zip; the "sevenzip" formula
-# only installs "7zz") and claude (a cask)
+# only installs "7zz") and claude/copilot (casks)
 row git git req ""
 row jq jq req "settings.json merges"
 row node node req "every hook runs on node"
@@ -55,6 +55,7 @@ row rsync rsync req ""
 row rg ripgrep req ""
 row 7z p7zip opt "mmm pack/unpack"
 row claude "--cask claude-code" opt "Claude Code"
+row copilot "--cask copilot-cli" opt "GitHub Copilot CLI"
 # Optional: the plugins this tool's own conventions lean on stylistically. Not a dependency --
 # mmm works without them -- and Claude Code only (Cursor has no marketplace equivalent).
 row oh-my-claudecode "" plugin "the wiki mmm sits on" Yeachan-Heo/oh-my-claudecode oh-my-claudecode@omc
@@ -190,7 +191,7 @@ if [ "$INTERACTIVE" = 1 ]; then
   printf '%s[H%s[2J' "$ESC" "$ESC"
 fi
 
-FORMULAS=""; CASK=0; PLUGINS=""
+FORMULAS=""; CASKS=""; PLUGINS=""
 i=1
 while [ "$i" -le "$N" ]; do
   eval "k=\$R${i}_kind n=\$R${i}_name f=\$R${i}_formula s=\$R${i}_state r=\$R${i}_repo id=\$R${i}_id"
@@ -199,8 +200,7 @@ while [ "$i" -le "$N" ]; do
   elif [ "$QUIT" = 0 ] && [ "$s" = 1 ]; then
     case "$k:$n" in
       plugin:*) if plugins_ok; then PLUGINS="$PLUGINS $r:$id"; fi ;;
-      *:claude) CASK=1 ;;
-      *) FORMULAS="$FORMULAS $f" ;;
+      *) case "$f" in "--cask "*) CASKS="$CASKS ${f#--cask }" ;; *) FORMULAS="$FORMULAS $f" ;; esac ;;
     esac
   fi
   i=$((i + 1))
@@ -212,9 +212,10 @@ if [ -n "$FORMULAS" ]; then
   # shellcheck disable=SC2086
   brew install $FORMULAS || echo "mmm: WARN — brew install failed, re-run it yourself: brew install$FORMULAS"
 fi
-if [ "$CASK" = 1 ]; then
-  echo "mmm: brew install --cask claude-code"
-  brew install --cask claude-code || echo "mmm: WARN — brew install --cask claude-code failed"
+if [ -n "$CASKS" ]; then
+  echo "mmm: brew install --cask$CASKS"
+  # shellcheck disable=SC2086
+  brew install --cask $CASKS || echo "mmm: WARN — brew install --cask$CASKS failed"
 fi
 if ! command -v git >/dev/null 2>&1; then
   echo "mmm: git is required to install — brew install git, then re-run" >&2
@@ -242,12 +243,15 @@ for f in "$TARGET"/hooks/*.mjs; do
   echo "mmm: hook -> ~/.claude/hooks/$(basename "$f")"
 done
 
-# The CLAUDE.md directive is the actual mechanism that makes an agent use mmm without being
-# asked -- the SessionStart brief alone is read-only. Append-only, idempotent via the marker.
+# The CLAUDE.md directive is what makes an agent use mmm unasked; the SessionStart brief is read-only.
+# An existing block is refreshed in place (consent was given when it was added), so updates reach it.
 CLAUDE_MD="$HOME/.claude/CLAUDE.md"
 SNIPPET="$TARGET/integrations/claude-snippet.md"
 if [ -f "$CLAUDE_MD" ] && grep -q '^# >>> mmm >>>$' "$CLAUDE_MD" 2>/dev/null; then
-  echo "mmm: CLAUDE.md directive already present in $CLAUDE_MD"
+  TMP=$(mktemp)
+  sed '/^# >>> mmm >>>$/,/^# <<< mmm <<<$/d' "$CLAUDE_MD" > "$TMP"
+  cat "$SNIPPET" >> "$TMP" && mv "$TMP" "$CLAUDE_MD"
+  echo "mmm: refreshed the mmm directive in $CLAUDE_MD"
 elif [ "$INTERACTIVE" = 1 ]; then
   printf 'mmm: add the mmm directive to %s so your agent uses it automatically? [Y/n] ' "$CLAUDE_MD"
   ANSWER=""
@@ -311,6 +315,11 @@ for pair in $PLUGINS; do
     echo "mmm: WARN — failed to install $plugin, install it yourself later: claude plugin install $plugin --scope user"
   fi
 done
+
+# after the plugins: Copilot gets the ponytail/caveman skills from the plugin cache
+if [ -d "$HOME/.copilot" ] || command -v copilot >/dev/null 2>&1; then
+  "$TARGET/bin/mmm" link-copilot || echo "mmm: WARN — Copilot linking failed, retry with: mmm link-copilot"
+fi
 
 # Without this, OMC's own SessionEnd hook keeps auto-generating empty session-log stub pages
 # into the wiki forever — every one of them dead weight, never promoted, never cleaned up. Only

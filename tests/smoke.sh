@@ -127,30 +127,64 @@ if command -v rsync >/dev/null 2>&1 && command -v 7z >/dev/null 2>&1; then
   git -C "$other" remote add origin https://example.invalid/other.git
   printf '# other\n' > "$other/CLAUDE.md"
   "$MMM" init "$other" >/dev/null
+  clash="$HOME/elsewhere/other"; mkdir -p "$clash"; git -C "$clash" init -q
+  git -C "$clash" remote add origin https://example.invalid/not-other.git
+  "$MMM" init "$clash" >/dev/null 2>&1 && fail "init clobbered a same-named project with a different remote"
+  ok "init refuses a same-named repo with a different remote"
+  git -C "$other" add -f CLAUDE.md && git -C "$other" -c user.name=t -c user.email=t@t commit -qm x
+  "$MMM" rebalance 2>&1 | grep -q "other: WARN CLAUDE.md is tracked" || fail "tracked CLAUDE.md did not warn"
+  jq '.projects.other.committedClaudeMd = true' "$HOME/.mmm/registry.json" > "$T/r.json" && cp "$T/r.json" "$HOME/.mmm/registry.json"
+  ! "$MMM" rebalance 2>&1 | grep -q "other: WARN CLAUDE.md" || fail "committedClaudeMd did not silence the warning"
+  ok "committedClaudeMd silences the tracked-CLAUDE.md warning"
   "$MMM" init --domain zzz "$HOME/other-root" >/dev/null   # domain root, no --from: nothing auto-adopted
   "$MMM" init "$proj" --domain zzz >/dev/null               # $proj ("demo") explicitly joins zzz
   printf -- '---\ntitle: Domain note\ncategory: test\ntags: [smoke]\nupdated: 2026-01-01\n---\nzzz-only fact\n' \
     > "$HOME/.mmm/domains/zzz/note.md"
   printf '\n- [[note]]\n' >> "$HOME/.mmm/domains/zzz/index.md"
 
-  # pack --domain writes an archive that opens with an empty password
+  # explicit password: an empty one makes 7z prompt on a controlling tty and hang
+  mkdir -p "$HOME/.mmm/projects/demo/.omc/state"; : > "$HOME/.mmm/projects/demo/.omc/state/s.json"; : > "$HOME/.mmm/projects/demo/.DS_Store"; : > "$HOME/.mmm/projects/demo/.wiki-lock.lock"
   packout="$T/domain.7z"
-  "$MMM" pack --domain zzz --out "$packout" < /dev/null >"$T/pack.out" 2>&1 \
+  MMM_PASSWORD=test "$MMM" pack --domain zzz --out "$packout" < /dev/null >"$T/pack.out" 2>&1 \
     || { cat "$T/pack.out"; fail "mmm pack --domain zzz"; }
-  ok "pack --domain zzz (empty password) writes an archive"
+  ok "pack --domain zzz writes an archive"
 
   # a domain pack holds only that domain, its members and global, with the registry trimmed to match
   extract="$T/domain-extract"; mkdir -p "$extract"
-  7z x -p"" "$packout" -o"$extract" >/dev/null 2>&1 || fail "packed archive did not open with an empty password"
+  7z x -ptest "$packout" -o"$extract" >/dev/null 2>&1 || fail "packed archive did not open with the password"
   [ -f "$extract/domains/zzz/note.md" ] || fail "packed archive missing the domain's own page"
   [ -f "$extract/global/index.md" ] || fail "packed archive should ship global by default"
   [ -d "$extract/projects/demo" ] || fail "packed archive missing the domain's member project"
   [ ! -e "$extract/projects/other" ] || fail "packed archive leaked a project outside the domain"
+  [ -z "$(find "$extract" \( -name .DS_Store -o -name .omc -o -name '*.lock' \))" ] || fail "packed archive carries runtime litter"
+  jq -e '[.projects[] | has("pathHint")] | any | not' "$extract/registry.json" >/dev/null || fail "scoped registry leaked a pathHint"
   jq -e '(.domains | keys) == ["zzz"]' "$extract/registry.json" >/dev/null \
     || fail "packed registry should list only the zzz domain: $(cat "$extract/registry.json")"
   jq -e '(.projects | keys) == ["demo"]' "$extract/registry.json" >/dev/null \
     || fail "packed registry leaked a project outside the domain: $(cat "$extract/registry.json")"
   ok "pack --domain zzz ships only that domain's wiki + members + global, registry trimmed to match"
+
+  MMM_PASSWORD=test "$MMM" pack --global --out "$T/global.7z" < /dev/null >"$T/pack.out" 2>&1 \
+    || { cat "$T/pack.out"; fail "mmm pack --global"; }
+  gx="$T/global-x"; mkdir -p "$gx"
+  7z x -ptest "$T/global.7z" -o"$gx" >/dev/null 2>&1 || fail "global pack did not open with the password"
+  [ -f "$gx/global/index.md" ] || fail "global pack missing global"
+  [ ! -e "$gx/projects" ] && [ ! -e "$gx/domains" ] || fail "global pack shipped projects/domains"
+  jq -e '.projects == {} and .domains == {} and (has("identity")|not) and (has("searchRoots")|not)' "$gx/registry.json" >/dev/null \
+    || fail "global pack registry should be empty: $(cat "$gx/registry.json")"
+  "$MMM" pack --global --domain zzz --out "$T/bad.7z" < /dev/null >/dev/null 2>&1 && fail "pack --global --domain should be refused"
+  ok "pack --global ships only global with an empty registry, and refuses to combine"
+
+  # a shipped page linking into a tier that does not ship resolves here but would dangle for the receiver
+  printf -- '---\ntitle: Elsewhere\ncategory: test\ntags: [smoke]\nupdated: 2026-01-01\n---\nnot shipped\n' > "$HOME/.mmm/projects/other/elsewhere.md"
+  printf -- '---\ntitle: Pointer\ncategory: test\ntags: [smoke]\nupdated: 2026-01-01\n---\nsee [[elsewhere]]\n' > "$HOME/.mmm/global/pointer.md"
+  printf '\n- [[pointer]]\n' >> "$HOME/.mmm/global/index.md"; printf '\n- [[elsewhere]]\n' >> "$HOME/.mmm/projects/other/index.md"
+  MMM_PASSWORD=test "$MMM" pack --domain zzz --out "$T/dangle.7z" < /dev/null >"$T/dangle.out" 2>&1 && fail "pack shipped a link that would dangle"
+  grep -q "\[\[elsewhere\]\] lives in 'other'" "$T/dangle.out" || { cat "$T/dangle.out"; fail "dangling link not reported"; }
+  [ ! -e "$T/dangle.7z" ] || fail "an archive with a dangling link was written"
+  MMM_PASSWORD=test "$MMM" pack --domain zzz --project demo,other --out "$T/ok.7z" < /dev/null >/dev/null 2>&1 || fail "link resolves once its tier ships"
+  ok "pack refuses [[links]] into tiers that do not ship"
+  rm "$HOME/.mmm/global/pointer.md" "$HOME/.mmm/projects/other/elsewhere.md"
 else
   echo "skip - pack --domain (needs rsync + 7z)"
 fi
@@ -280,15 +314,15 @@ if command -v rsync >/dev/null 2>&1; then
 
   # a scoped pack carries no identity
   if command -v 7z >/dev/null 2>&1; then
-    mI pack --domain vid --out "$T/id.7z" </dev/null >"$T/id.out" 2>&1 || { cat "$T/id.out"; fail "pack --domain vid"; }
-    mkdir -p "$T/id-x"; 7z x -p"" "$T/id.7z" -o"$T/id-x" >/dev/null 2>&1 || fail "could not open the scoped pack"
+    MMM_PASSWORD=test mI pack --domain vid --out "$T/id.7z" </dev/null >"$T/id.out" 2>&1 || { cat "$T/id.out"; fail "pack --domain vid"; }
+    mkdir -p "$T/id-x"; 7z x -ptest "$T/id.7z" -o"$T/id-x" >/dev/null 2>&1 || fail "could not open the scoped pack"
     jq -e '(has("identity") | not) and ([.domains[] | has("identity")] | any | not)' "$T/id-x/registry.json" >/dev/null \
       || fail "a scoped pack must not carry identity"
     ok "a scoped pack carries no identity"
 
     # pack --project ships only that project, and its registry has no identity or searchRoots
-    mI pack --project plain --out "$T/id-p.7z" </dev/null >"$T/id.out" 2>&1 || { cat "$T/id.out"; fail "pack --project plain"; }
-    mkdir -p "$T/id-px"; 7z x -p"" "$T/id-p.7z" -o"$T/id-px" >/dev/null 2>&1 || fail "could not open the project pack"
+    MMM_PASSWORD=test mI pack --project plain --out "$T/id-p.7z" </dev/null >"$T/id.out" 2>&1 || { cat "$T/id.out"; fail "pack --project plain"; }
+    mkdir -p "$T/id-px"; 7z x -ptest "$T/id-p.7z" -o"$T/id-px" >/dev/null 2>&1 || fail "could not open the project pack"
     [ -d "$T/id-px/projects/plain" ] && [ ! -e "$T/id-px/projects/in-dom" ] || fail "a project pack should hold only that project"
     jq -e '(.projects | keys) == ["plain"] and (has("identity") | not) and (has("searchRoots") | not)' "$T/id-px/registry.json" >/dev/null \
       || fail "a project pack's registry should list only that project and carry no identity or searchRoots: $(cat "$T/id-px/registry.json")"

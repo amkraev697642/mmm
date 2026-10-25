@@ -93,7 +93,7 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   `host/owner` groups found instead of guessing which ones are yours.
 - **`mmm doctor` is the only enforced gate** — nothing about wiki content is enforced on
   commits; `pack` runs the full doctor battery first and refuses to write an archive if it
-  fails. `pack --project`/`--domain` scopes which pages' FAIL/WARN block it to the shipped
+  fails. `pack --project`/`--domain`/`--global` scopes which pages' FAIL/WARN block it to the shipped
   tiers (`MMM_DOCTOR_SCOPE`), but `[[wikilink]]` resolution always runs whole-tree.
 - **`mmm ask`** reduces the natural-language question to an `rg` alternation pattern
   (stopword-filtered) before calling `mmm-query.py --json`, then pipes those excerpts into one
