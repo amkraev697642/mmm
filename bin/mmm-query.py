@@ -62,6 +62,7 @@ def main() -> int:
     ap.add_argument("--domain")
     ap.add_argument("--global-only", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--any", type=int, metavar="N", help="rank pages by how many terms they match, print the top N with full text")
     args = ap.parse_args()
 
     root = Path(args.mmm_home)
@@ -88,11 +89,17 @@ def main() -> int:
         if proj_root.is_dir():
             dirs += sorted(p for p in proj_root.iterdir() if p.is_dir())
 
-    per_term_hits = [rg_matches(t, dirs) for t in args.terms]
-    # multiple bare words = AND: only pages every term matched somewhere in
-    common_files = set(per_term_hits[0]) if per_term_hits else set()
-    for h in per_term_hits[1:]:
-        common_files &= set(h)
+    def search(terms):
+        hits = [rg_matches(t, dirs) for t in terms]
+        combine = set.union if args.any else set.intersection
+        return hits, combine(*(set(h) for h in hits))
+
+    per_term_hits, common_files = search(args.terms)
+    words = [w for t in args.terms for w in t.split()]
+    if not common_files and len(words) > len(args.terms):
+        print("mmm query: no exact phrase match, showing pages with all the words", file=sys.stderr)
+        args.terms = words
+        per_term_hits, common_files = search(words)
     if not common_files:
         print(f"mmm query: no matches for all of {args.terms!r}", file=sys.stderr)
         return 1
@@ -130,6 +137,15 @@ def main() -> int:
         return 2
 
     results.sort(key=lambda r: (-r["score"], tier_rank(r["file"]), r["file"]))
+
+    if args.any:
+        for r in results:
+            r["text"] = Path(r["file"]).read_text(errors="replace")
+            head = f'{r["title"]} {" ".join(r["tags"])} {Path(r["file"]).stem}'.lower()
+            r["score"] = sum((t in r["text"].lower()) + 2 * (t in head) for t in terms_l)
+        results.sort(key=lambda r: (-r["score"], -sum(r["text"].lower().count(t) for t in terms_l)))
+        print(json.dumps([{k: r[k] for k in ("file", "title", "text")} for r in results[: args.any]], indent=2))
+        return 0
 
     if args.json:
         print(json.dumps(results, indent=2))

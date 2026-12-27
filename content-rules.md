@@ -57,6 +57,11 @@ git-ignored symlink (`mmm rebalance` maintains it), so it is never committed to 
 An untracked `AGENTS.md` (the file Codex, Copilot and Cursor read) is handled the same way; a
 committed one is the team's file and stays in the repo.
 
+## Personal pages
+The `personal` domain records a person, not code. It keeps dated changes of mind: add a new dated
+line rather than rewriting the old one. Write only what the person said or confirmed, and mark
+anything inferred as inferred.
+
 ## `tasks.md`
 One per project, named exactly `tasks.md` (not `<project>-tasks.md` — a real inconsistency this
 rule is written down specifically to prevent from recurring). Two sections only: `## To

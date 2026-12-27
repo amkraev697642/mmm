@@ -26,7 +26,7 @@ See [docs/setup.md](docs/setup.md) — including how to turn `~/mmm` into a fork
 
 A knowledge base for you and your AI coding agent (Claude Code, Cursor) — a global wiki
 (things true across every project), an optional **domain** wiki per cross-cutting concern
-(things true across every project of one aspect — say `video` or `developer-advocate` — but not
+(things true across every project of one aspect — say `video` or `oss` — but not
 the rest), and each project's own (its tasks, architecture, incident history). Symlinked into the
 `~/.omc/wiki` / `<repo>/.omc/wiki` paths your agent already reads and writes (an oh-my-claudecode
 convention — mmm works standalone, without it).
@@ -49,6 +49,10 @@ mmm a --save "..."          # same, and append the answer to this project's log.
 mmm links some-page         # what links here, what it links to (--orphans: nothing links here)
 mmm tidy                    # a claude session that merges duplicates and drops stale facts
 mmm git log --stat          # ~/.mmm is a local git repo: history, diff, undo
+mmm verify                  # run this project's check command (--set "<cmd>" to change it)
+mmm weekly                  # report: budget, scored tasks, goals, upstream changes (--install: weekly job)
+mmm next                    # pick the best open task, run it unattended in a separate worktree
+                            # (--pick: only choose; --task N: that one). Leaves an uncommitted diff
 ```
 
 What's actually automatic vs. what you (or your agent) still have to do:
@@ -81,7 +85,8 @@ per page) live in [content-rules.md](content-rules.md).
 - **It can't leak into your project's git history** — `mmm` never touches project git beyond
   confirming `.omc` is ignored.
 - **It travels.** `mmm pack --project <key>` hands a teammate (or another machine) one
-  encrypted file instead of a Notion space that's 40% stale.
+  encrypted file instead of a Notion space that's 40% stale. Your global notes and agent settings
+  stay home unless you add `--with-global`.
 
 If you've used Obsidian/Logseq/Foam (same content model), a dotfiles manager like chezmoi
 (same symlink-and-archive mechanism), or Cline's Memory Bank (same motivation), this will

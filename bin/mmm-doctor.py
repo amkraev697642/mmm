@@ -206,7 +206,7 @@ def main() -> int:
     if SHIPPED:
         if dangling_on_receiver:
             fail = True
-            print("FAIL: [[links]] to pages that are not in this archive (they would dangle for the receiver):")
+            print("FAIL: [[links]] to pages that are not in this archive (they would dangle for the receiver; --with-global ships global):")
             for f, slug, tier in dict.fromkeys(dangling_on_receiver):
                 print(f"  {f}: [[{slug}]] lives in '{tier}'")
         else:
@@ -255,6 +255,18 @@ def main() -> int:
         print("WARN: links into superseded pages:")
         for f, slug, repl in to_superseded:
             print(f"  {f}: [[{slug}]] is superseded by {repl}")
+
+    by_stem: dict[str, list[tuple[str, Path]]] = {}
+    for tier_name, f in all_pages:
+        if f.name not in NO_FRONTMATTER_NAMES and not any(is_under(f, d) for d in EXEMPT_FROM_FRONTMATTER):
+            by_stem.setdefault(f.stem, []).append((tier_name, f))
+    duplicates = [fs for fs in by_stem.values() if len(fs) > 1 and (not SCOPE or any(t in SCOPE for t, _ in fs))]
+    if duplicates:
+        print("WARN: pages sharing a name ([[links]] can only reach one of them):")
+        for fs in duplicates:
+            print(f"  {', '.join(str(f) for _, f in fs)}")
+    else:
+        print("PASS: page names are unique")
 
     unindexed = []
     for tier_name, tier_dir in tiers(root):

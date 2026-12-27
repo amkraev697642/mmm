@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// SessionEnd: one haiku call per session pulls durable findings (-> tier log.md) and reusable
+// SessionEnd: one haiku call per session pulls durable findings and judgment calls (-> the project's log.md) and reusable
 // shell tricks (-> global/terminal-fu/log.md) out of the transcript. Promotion to real pages
 // stays with `mmm tidy` -- placement is a judgment call, this is just the inbox.
 //
@@ -7,17 +7,19 @@
 // blocks session exit. That nested `claude -p` is itself a real session and fires its own
 // SessionEnd -- MMM_HARVESTING=1 on its env is how the resulting hook invocation recognizes
 // itself and no-ops instead of recursing forever.
-import { readFileSync, appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { remoteId } from './remote-id.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const MMM_DATA = join(homedir(), '.mmm');
 const MIN_TURNS = 20;
 const TAIL_BYTES = 30 * 1024;
 const MAX_TRICKS = 8;
+const PROMPT_HEAD = "You're harvesting one Claude Code session";
 
 const [, , mode, ...rest] = process.argv;
 
@@ -59,10 +61,16 @@ function countTurns(transcriptPath) {
 
 function runHarvest(transcriptPath, cwd) {
   if (!transcriptPath || !existsSync(transcriptPath)) return;
-  const { text, bashCandidates } = parseTranscript(transcriptPath);
+  const id = basename(transcriptPath, '.jsonl').slice(0, 8);
+  const lines = redact(readFileSync(transcriptPath, 'utf8')).split('\n').filter(Boolean);
+  // sessions are resumed for days: each note says how far it read, and the next one starts there
+  const from = Math.max(0, ...noted(id));
+  const { text, bashCandidates, firstPrompt, sessionCwd } = parseTranscript(lines.slice(from));
   if (!text && bashCandidates.length === 0) return;
+  if (firstPrompt.startsWith(PROMPT_HEAD)) return; // a harvest call's own transcript, met during backfill
 
-  const firstPrompt = truncate(text.split('\n').find((l) => l.trim()) || 'session', 90);
+  const tier = projectTier(cwd || sessionCwd);
+  const log = tier && join(tier, 'log.md');
   const prompt = buildPrompt(text, bashCandidates);
 
   let output;
@@ -77,10 +85,12 @@ function runHarvest(transcriptPath, cwd) {
   const findings = section(output, 'SESSION FINDINGS');
   const tricks = section(output, 'TERMINAL-FU');
 
-  if (findings) {
-    const log = join(resolveTier(cwd), 'log.md');
+  const judgment = section(output, 'JUDGMENT');
+  // no registered project, no findings: global is shared across clients
+  if (log && (findings || judgment)) {
+    const body = [findings, judgment && `### Judgment\n\n${judgment}`].filter(Boolean).join('\n\n');
     mkdirSync(dirname(log), { recursive: true });
-    appendFileSync(log, `\n## [${today()}] session | ${firstPrompt}\n\n${findings}\n`);
+    appendFileSync(log, `\n## [${today()}] session ${id} @${lines.length} | ${truncate(firstPrompt || 'session', 90)}\n\n${body}\n`);
   }
   if (tricks) {
     const log = join(MMM_DATA, 'global', 'terminal-fu', 'log.md');
@@ -89,13 +99,19 @@ function runHarvest(transcriptPath, cwd) {
   }
 }
 
+// credentials embedded in URLs must reach neither the model nor the store
+function redact(s) {
+  return s.replace(/:\/\/[^\s/"'`]+@/g, '://');
+}
+
 // keep only user prompts + assistant text (drop tool payloads) for the findings prompt; Bash
 // tool_use calls and fenced shell blocks in assistant text are pulled separately for terminal-fu
-function parseTranscript(transcriptPath) {
-  const lines = readFileSync(transcriptPath, 'utf8').split('\n');
+function parseTranscript(lines) {
   const textParts = [];
   const bashCandidates = [];
   const seen = new Set();
+  let firstPrompt = '';
+  let sessionCwd = '';
 
   const addCandidate = (command, description) => {
     const key = command.trim().replace(/\s+/g, ' ');
@@ -108,13 +124,15 @@ function parseTranscript(transcriptPath) {
     if (!line.trim()) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
+    sessionCwd ||= entry.cwd || '';
     const role = entry.type;
     if (role !== 'user' && role !== 'assistant') continue;
     const content = entry.message?.content;
     const blocks = Array.isArray(content) ? content : (typeof content === 'string' ? [{ type: 'text', text: content }] : []);
     for (const block of blocks) {
       if (block.type === 'text' && block.text) {
-        textParts.push(block.text);
+        if (role === 'user' && !firstPrompt && !entry.isMeta && !block.text.startsWith('<')) firstPrompt = block.text.split('\n')[0];
+        textParts.push(`${role === 'user' ? 'USER' : 'ASSISTANT'}: ${block.text}`);
         if (role === 'assistant') {
           for (const m of block.text.matchAll(/```(?:bash|sh|zsh)\n([\s\S]*?)```/g)) addCandidate(m[1], '');
         }
@@ -127,7 +145,7 @@ function parseTranscript(transcriptPath) {
   let text = textParts.join('\n').replace(/<private>[\s\S]*?<\/private>/g, '');
   const buf = Buffer.from(text, 'utf8');
   if (buf.length > TAIL_BYTES) text = buf.subarray(buf.length - TAIL_BYTES).toString('utf8');
-  return { text, bashCandidates };
+  return { text, bashCandidates, firstPrompt, sessionCwd };
 }
 
 // bare no-arg commands and status-only git reads aren't tricks -- everything else (including
@@ -143,10 +161,13 @@ function buildPrompt(text, bashCandidates) {
   const candidateBlock = bashCandidates.slice(0, 40).map((c, i) =>
     `${i + 1}. ${c.description ? `(${c.description}) ` : ''}\n\`\`\`\n${c.command}\n\`\`\``).join('\n');
 
-  return `You're harvesting one Claude Code session for a personal knowledge base. Respond in exactly this shape, omitting a whole heading (including its "##" line) if it has nothing to add. If both are empty, respond with nothing at all.
+  return `${PROMPT_HEAD} for a personal knowledge base. Respond in exactly this shape, omitting a whole heading (including its "##" line) if it has nothing to add. If all are empty, respond with nothing at all.
 
 ## SESSION FINDINGS
 At most 5 bullets: durable findings, decisions, or bug root causes from this session that are worth remembering later. Skip anything trivial or already obvious from the code.
+
+## JUDGMENT
+At most 5 bullets about how the USER decides, only from what USER lines say: corrections they made and choices between options, each as "situation; options; choice; why". Write "why not stated" rather than guess.
 
 ## TERMINAL-FU
 At most ${MAX_TRICKS} reusable shell tricks (this project + any others), picked from the candidate commands below. A trick is NOT limited to one line -- keep multi-line scripts, pipelines and heredocs exactly as multi-line, never collapse them. For each: a "### <category>: <what it does>" heading, the command as a fenced code block with placeholders instead of any local path/secret/username, and one line on why it works or when to reach for it.
@@ -164,19 +185,30 @@ function section(output, heading) {
   return m ? m[1].trim() : '';
 }
 
-// mirrors current_tier() in bin/mmm: this checkout's project if registered, else global
-function resolveTier(cwd) {
-  if (cwd) {
+// line counts already covered by this session's notes, in any project's log
+function noted(id) {
+  let dirs = [];
+  try { dirs = readdirSync(join(MMM_DATA, 'projects')); } catch { return []; }
+  return dirs.flatMap((d) => {
     try {
-      const remote = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
-        .toString().trim();
-      const registry = JSON.parse(readFileSync(join(MMM_DATA, 'registry.json'), 'utf8'));
-      for (const [key, info] of Object.entries(registry.projects || {})) {
-        if (info.remote === remote) return join(MMM_DATA, 'projects', key);
-      }
-    } catch { /* not a git repo, or no matching registry entry */ }
-  }
-  return join(MMM_DATA, 'global');
+      const log = readFileSync(join(MMM_DATA, 'projects', d, 'log.md'), 'utf8');
+      return [...log.matchAll(new RegExp(`session ${id} @(\\d+) \\|`, 'g'))].map((m) => Number(m[1]));
+    } catch { return []; }
+  });
+}
+
+// this checkout's registered project, else null
+function projectTier(cwd) {
+  if (!cwd || !existsSync(cwd)) return null;
+  try {
+    const remote = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
+      .toString().trim();
+    const registry = JSON.parse(readFileSync(join(MMM_DATA, 'registry.json'), 'utf8'));
+    for (const [key, info] of Object.entries(registry.projects || {})) {
+      if (info.remote && remoteId(info.remote) === remoteId(remote)) return join(MMM_DATA, 'projects', key);
+    }
+  } catch { /* not a git repo, or no registry */ }
+  return null;
 }
 
 function today() {

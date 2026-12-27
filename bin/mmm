@@ -2,7 +2,7 @@
 # mmm — canonical wiki store, symlinked into each project's .omc/wiki. See ~/mmm/README.md.
 set -euo pipefail
 
-MMM_VERSION="0.0.4 build 261026"
+MMM_VERSION="0.5.0 build 261226"
 MMM_HOME="${MMM_HOME:-$HOME/.mmm}"  # private data. ~/mmm (no dot) is the tool itself — bin/, README, .git
 MMM_SELF="${BASH_SOURCE[0]}"
 [ -L "$MMM_SELF" ] && MMM_SELF="$(readlink "$MMM_SELF")"  # one hop is all we ever create
@@ -202,7 +202,7 @@ cmd_status() {
     if [ -n "$root" ]; then
       status_one "$d" "$(expand_tilde "$root")/.omc/wiki" "$MMM_HOME/domains/$d"
     else
-      echo "  $d: no root on this machine (aspect only)"
+      echo "  $d: aspect only: $(jq -r --arg d "$d" '[.projects | to_entries[] | select(.value.domains // [] | index($d)) | .key] | join(", ") | if . == "" then "no projects" else . end' "$REGISTRY")"
     fi
   done
   echo "projects:"
@@ -231,29 +231,6 @@ seed_index() {
       for f in "${found[@]}"; do printf -- '- `%s` at project root\n' "$f"; done
     } >> "$idx"
   fi
-}
-
-# first line of a placeholder CLAUDE.md mmm wrote itself -- wiki-brief.mjs greps for this same
-# literal to flag it at the next interactive session start
-CLAUDE_MD_PLACEHOLDER='<!-- mmm:placeholder -->'
-ensure_claude_md() {
-  local root="$1" store="$2"
-  [ -f "$root/CLAUDE.md" ] && return 0
-  # a fresh checkout of an already-adopted project has its CLAUDE.md in the store, not in the repo
-  [ -f "$store/CLAUDE.md" ] && return 0
-  # a synchronous 'claude -p /init' here has no approval channel (non-interactive) -- it either
-  # hangs or silently times out with nothing written. Instead: drop a placeholder instantly (no
-  # model call, no 'claude' CLI dependency) and let the next real interactive session run /init
-  # itself, where approval actually works. Lazy by design, not a fallback for a missing binary.
-  mkdir -p "$store"
-  cat > "$store/CLAUDE.md" <<EOF
-$CLAUDE_MD_PLACEHOLDER
-# CLAUDE.md
-
-mmm adopted this project before it had a CLAUDE.md. Run \`/init\` in your next interactive
-session to generate the real one -- this placeholder only keeps the symlink valid until then.
-EOF
-  echo "mmm: no CLAUDE.md in $root — left a placeholder ($store/CLAUDE.md), run /init interactively to fill it in"
 }
 
 # real file lives in the store, repo gets a git-ignored symlink; always returns 0 so one project never stops a rebalance or pack.
@@ -406,13 +383,80 @@ cmd_identity() {
   echo "To edit, see ~/.mmm/registry.json"
 }
 
+# --- verify ----------------------------------------------------------------
+# one command per project that an agent can run by itself; stored in the registry, repo-relative
+detect_verify() {
+  local r="$1" f sh=""
+  for f in "$r"/tests/*.sh; do
+    [ -f "$f" ] && [ "${f##*/}" != lib.sh ] && sh="$sh${sh:+ && }bash tests/${f##*/}"
+  done
+  if [ -n "$sh" ]; then echo "$sh"
+  elif [ -f "$r/pubspec.yaml" ] && [ -d "$r/test" ]; then
+    if grep -q 'sdk: *flutter' "$r/pubspec.yaml"; then echo "flutter analyze && flutter test"; else echo "dart analyze && dart test"; fi
+  elif [ -f "$r/pom.xml" ]; then echo "mvn clean verify"
+  elif [ -f "$r/gradlew" ]; then echo "./gradlew test"
+  elif [ -f "$r/package.json" ] && jq -e '.scripts.test // "" | . != "" and (contains("no test specified") | not)' "$r/package.json" >/dev/null 2>&1; then echo "npm test"
+  elif grep -q '^test:' "$r/Makefile" 2>/dev/null; then echo "make test"
+  fi
+}
+
+set_verify() { reg_edit --arg k "$1" --arg v "$2" '.projects[$k].verify = $v'; }
+
+ask_verify() {
+  local key="$1" root="$2" found answer
+  [ -t 0 ] && [ -t 1 ] || return 0
+  jq -e --arg k "$key" '.projects[$k].verify' "$REGISTRY" >/dev/null 2>&1 && return 0
+  found=$(detect_verify "$root")
+  if [ -n "$found" ]; then
+    read -r -p "mmm: verify command for $key [$found] (enter to accept, or type another, 'none', 'skip'): " answer
+    answer=${answer:-$found}
+  else
+    read -r -p "mmm: no test suite found in $key -- verify command ('none' if it has no tests, enter to skip): " answer
+  fi
+  [ -z "$answer" ] || [ "$answer" = skip ] || set_verify "$key" "$answer"
+}
+
+# a green run that ran nothing is a failure (a plain 'mvn test' with skipTests does exactly that)
+ran_no_tests() {
+  local cmd="$1" log="$2" ran='Tests run: [1-9]|^(# |ℹ )?tests [1-9]|All tests passed|[1-9][0-9]* (passing|passed)'
+  grep -qE "$ran" "$log" && return 1
+  case "$cmd" in *mvn*test*|*mvn*verify*) return 0 ;; esac
+  grep -qE 'Tests are skipped|No tests (found|ran|were found|to run)|No test files|Tests run: 0|^(# |ℹ )?tests 0$|(^| )0 passing' "$log"
+}
+
+cmd_verify() {
+  need jq git
+  local mode=run new=""
+  case "${1:-}" in
+    --detect) mode=detect; shift ;;
+    --set) [ $# -ge 2 ] || die "usage: mmm verify --set <command|none> [path]"; mode=set; new="$2"; shift 2 ;;
+  esac
+  local root key cmd log
+  root=$(git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null) || die "not a git repo: ${1:-.}"
+  if [ "$mode" = detect ]; then detect_verify "$root"; return 0; fi
+  key=$(key_for_remote "$(git -C "$root" remote get-url origin 2>/dev/null || true)" || true)
+  [ -n "$key" ] || die "not a registered project -- run 'mmm init $root' first"
+  if [ "$mode" = set ]; then set_verify "$key" "$new"; echo "mmm: $key verify = $new"; return 0; fi
+  cmd=$(jq -r --arg k "$key" '.projects[$k].verify // empty' "$REGISTRY")
+  [ -n "$cmd" ] || die "$key has no verify command -- ask the user, then: mmm verify --set '<command>' (detected: $(detect_verify "$root"))"
+  [ "$cmd" != none ] || { echo "mmm verify: $key has no tests (marked none) -- nothing was verified"; exit 2; }
+  log="${TMPDIR:-/tmp}/mmm-verify-$key.log"
+  echo "mmm verify: $key: $cmd"
+  echo "mmm verify: log $log"
+  local rc=0
+  (cd "$root" && bash -c "set -o pipefail; $cmd") >"$log" 2>&1 </dev/null || rc=$?
+  tail -n 15 "$log"
+  if [ "$rc" != 0 ]; then echo "mmm verify: FAIL ($key, exit $rc)"; exit 1; fi
+  if ran_no_tests "$cmd" "$log"; then echo "mmm verify: FAIL ($key ran no tests)"; exit 1; fi
+  echo "mmm verify: PASS ($key)"
+}
+
 init_one() {
   local key="$1" root="$2" wiki="$3" store="$4" seed="$5" force_merge="$6" kind="${7:-project}"
   # global/domain roots aren't git repos (a domain root is just a folder of repos) -- only an
   # actual project checkout gets the .gitignore and CLAUDE.md treatment
   if [ "$kind" = "project" ]; then
     ensure_ignored "$root" .omc || die "could not confirm .omc is git-ignored in $root — refusing to init"
-    [ "$seed" = 1 ] && ensure_claude_md "$root" "$store"
   fi
   if [ -L "$wiki" ] && [ -e "$wiki" ] && [ "$(realpath_of "$wiki")" = "$(realpath_of "$store")" ]; then
     echo "mmm: $key already initialized"
@@ -484,6 +528,7 @@ cmd_init() {
   link_claude_md "$key" "$path"
   link_claude_md "$key" "$path" AGENTS.md
   link_auto_memory "$key" "$path"
+  ask_verify "$key" "$path"
 
   # domain membership: an explicit --domain always joins (and creates the domain if new); with
   # none given, auto-join every existing domain whose sources match this repo's host/owner
@@ -624,6 +669,20 @@ cmd_rebalance() {
 }
 
 # --- doctor ------------------------------------------------------------------
+# only judges a machine install.sh has touched: it registers the SessionStart brief first
+check_install() {
+  local settings="$HOME/.claude/settings.json" md="$HOME/.claude/CLAUDE.md" root="$MMM_BIN/.." h stale=0
+  grep -q 'wiki-brief\.mjs' "$settings" 2>/dev/null || return 0
+  echo "-- install --"
+  for h in $(grep -oE 'node ~/\.claude/hooks/[a-z-]+\.mjs' "$root/install.sh" | sed 's|.*/||' | sort -u); do
+    if ! grep -q "$h" "$settings" || [ ! -e "$HOME/.claude/hooks/$h" ]; then echo "WARN: hook $h is not installed -- re-run install.sh"; stale=1; fi
+  done
+  if grep -q '^# >>> mmm >>>$' "$md" 2>/dev/null && ! sed -n '/^# >>> mmm >>>$/,/^# <<< mmm <<<$/p' "$md" | cmp -s - "$root/integrations/claude-snippet.md"; then
+    echo "WARN: the mmm block in $md is out of date -- re-run install.sh"; stale=1
+  fi
+  [ "$stale" = 1 ] || echo "PASS: hooks and the CLAUDE.md block are current"
+}
+
 cmd_doctor() {
   need jq git rg
   local fail=0 scope="${1:-}"  # comma-separated project-keys/domain-names, or empty for the whole store
@@ -675,6 +734,10 @@ cmd_doctor() {
     fi
     install_identity_hook "$path" || echo "WARN: $k has a pre-commit hook that isn't mmm's, so its identity isn't enforced at commit time"
   done
+  echo "-- verify commands --"
+  for k in $(jq -r '.projects | to_entries[] | select(.value.verify == null and .value.status != "deprecated") | .key' "$REGISTRY"); do
+    resolve_path "$k" >/dev/null && echo "WARN: $k has no verify command -- mmm verify --set '<command|none>' <path>"
+  done
   echo "-- symlink health --"
   cmd_status
   [ "$STATUS_ISSUES" -gt 0 ] && fail=1
@@ -684,6 +747,7 @@ cmd_doctor() {
     path=$(resolve_path "$k") && paths=$(jq --arg k "$k" --arg p "$path" '.[$k] = $p' <<< "$paths")
   done
   MMM_PROJECT_PATHS="$paths" MMM_DOCTOR_SCOPE="$scope" python3 "$MMM_BIN/mmm-doctor.py" "$MMM_HOME" || fail=1
+  check_install
   echo "-- claude/ subset plugins --"
   if [ -f "$MMM_HOME/claude/settings.json" ]; then
     local p val
@@ -701,7 +765,7 @@ cmd_doctor() {
 # --- pack / unpack -----------------------------------------------------------
 cmd_pack() {
   need 7z jq git
-  local projects="" out="" no_global=0 domain_list="" global_only=0
+  local projects="" out="" no_global=0 with_global=0 domain_list="" global_only=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --project) projects="$2"; shift 2 ;;
@@ -709,10 +773,15 @@ cmd_pack() {
       --out) out="$2"; shift 2 ;;
       --no-global) no_global=1; shift ;;
       --global) global_only=1; shift ;;
+      --with-global) with_global=1; shift ;;
       *) die "unknown pack option: $1" ;;
     esac
   done
   if [ "$global_only" = 1 ] && [ -n "$projects$domain_list" -o "$no_global" = 1 ]; then die "--global ships only global: it can't combine with --project, --domain or --no-global"; fi
+  # a scoped pack is a hand-over: the sender's global notes and agent settings ship only on request
+  local scoped=0
+  [ -z "$projects$domain_list" ] || scoped=1
+  [ "$scoped" = 0 ] || [ "$with_global" = 1 ] || no_global=1
   snapshot "mmm: before pack"
   cmd_rebalance  # before doctor, so a CLAUDE.md that slipped back into a repo is in the store when it is archived
 
@@ -746,7 +815,7 @@ cmd_pack() {
   # bin/ lives in ~/mmm (the tool), not ~/.mmm (the data) — reinstall the tool separately
   local args=()
   [ "$no_global" = 1 ] || args+=(global)
-  [ -d "$MMM_HOME/claude" ] && args+=(claude)
+  [ -d "$MMM_HOME/claude" ] && { [ "$scoped" = 0 ] || [ "$with_global" = 1 ]; } && args+=(claude)
 
   if [ -n "$domain_list" ]; then
     local d
@@ -786,6 +855,7 @@ cmd_pack() {
   # runtime litter that agents and Finder scatter through the store (nested .omc/state, locks, .DS_Store) is not wiki content
   enc_args+=(-xr'!.DS_Store' -xr'!.omc' -xr'!*.lock')
   case "$out" in *.7z|*.7Z) enc_args+=(-mhe=on) ;; esac
+  echo "mmm: packing registry.json ${args[*]}"
   ( cd "$MMM_HOME" && 7z a -mx=9 "${enc_args[@]}" "$out" "$registry_src" "${args[@]}" )
   [ -n "$registry_tmpdir" ] && rm -rf "$registry_tmpdir"
   echo "mmm: wrote $out"
@@ -918,16 +988,17 @@ cmd_ask() {
 import re, sys
 stop = set('a an the is are was were be been being of to for in on at by with from as it its '
            'this that what which who whom how do does did can could would should will shall '
-           'not no yes i you your my me we they he she and or if but'.split())
+           'not no yes i you your my me we they he she and or if but why when where'.split())
 words = re.findall(r'[A-Za-z0-9_]+', sys.argv[1].lower())
 kw = [w for w in words if w not in stop and len(w) > 2]
-print('|'.join(dict.fromkeys(kw)) if kw else sys.argv[1])
+print(' '.join(dict.fromkeys(kw)) if kw else sys.argv[1])
 " "$q")
   local hits
-  hits=$(python3 "$MMM_BIN/mmm-query.py" "$MMM_HOME" --json "$pattern") || die "mmm query found nothing relevant to: $q"
+  # shellcheck disable=SC2086 -- one term per keyword
+  hits=$(python3 "$MMM_BIN/mmm-query.py" "$MMM_HOME" --any 5 $pattern) || die "mmm query found nothing relevant to: $q"
   local answer
-  answer=$(printf '%s\n' "$hits" | claude -p "Given ONLY these wiki excerpts (JSON), answer concisely: $q
-Cite the page filename(s) you used. If the excerpts don't answer it, say so.")
+  answer=$(printf '%s\n' "$hits" | claude -p "Given ONLY these wiki pages (JSON), answer concisely: $q
+Cite the page filename(s) you used. If the pages don't answer it, say so.")
   printf '%s\n' "$answer"
   [ "$save" = 1 ] || return 0
   # log.md, not a new page: an answer is a synthesis worth keeping, but deciding where it belongs
@@ -995,6 +1066,31 @@ entries, fold the useful ones into topic pages there too (terminal-fu/git.md, te
 # backfill for the session-harvest SessionEnd hook: re-run it over transcripts it never saw
 # (installed after they happened, or the hook was off). Same script, same one-call-per-transcript
 # cost, just invoked directly instead of via the hook's stdin contract.
+cmd_weekly() {
+  need node git
+  [ "${1:-}" = --install ] || { MMM_HOME="$MMM_HOME" node "$MMM_BIN/mmm-weekly.mjs" "$@"; return; }
+  [ "$(uname)" = Darwin ] || die "weekly --install needs macOS launchd; run 'mmm weekly' from cron instead"
+  need claude
+  local plist="$HOME/Library/LaunchAgents/com.mmm.weekly.plist"
+  mkdir -p "$(dirname "$plist")" "$HOME/Library/Logs"
+  # launchd starts with a bare PATH, so today's is written in; Saturday 10:00, or at next wake
+  cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.mmm.weekly</string>
+  <key>ProgramArguments</key><array><string>$MMM_BIN/mmm</string><string>weekly</string><string>--open</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>
+  <key>StartCalendarInterval</key><dict><key>Weekday</key><integer>6</integer><key>Hour</key><integer>10</integer><key>Minute</key><integer>0</integer></dict>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/mmm-weekly.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/mmm-weekly.log</string>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "mmm: weekly report scheduled ($plist), log $HOME/Library/Logs/mmm-weekly.log"
+}
+
 cmd_harvest() {
   need claude
   local since="" days d
@@ -1131,12 +1227,16 @@ usage:
                                       guessing. A rootless domain is a pure aspect: no on-disk
                                       wiki, join projects one at a time with 'init <path> --domain'
   mmm identity                       check this repo's git name/email against its domain's (edit ~/.mmm/registry.json)
+  mmm next [path] [--pick|--task n]   pick the best open task and run it unattended in a worktree (no commit, no push)
+  mmm weekly [--dry-run|--install]    budget, scored tasks, goals and upstream changes; --install runs it Saturdays
+  mmm verify [path]                  run the project's verify command (--set <cmd|none>, --detect)
   mmm doctor                         full health check (links, index, secrets, git-ignore)
   mmm link-copilot                   link the Copilot CLI instructions and ponytail/caveman skills (if installed)
   mmm rebalance                      move each project's CLAUDE.md and Claude Code auto memory into the
                                       store, leave symlinks behind (runs automatically before pack)
   mmm forget <key>                   drop a registered project (fixes a stale/absent entry)
   mmm pack [--global | --project k1,k2] [--domain d1,d2] [--out f] [--no-global]   encrypted archive of ~/.mmm
+                                      (--project/--domain leave out global/ and claude/ unless --with-global)
   mmm unpack <archive> [--into dir]  extract an archive, then link global + every project found here
   mmm push [url] [--password p]      pack, then push the encrypted archive to a git repo (url or $MMM_SYNC_URL, first time only)
   mmm pull [url] [--password p]      fetch that archive and 3-way merge it into ~/.mmm (conflicts: fix, commit)
@@ -1173,11 +1273,14 @@ case "$cmd" in
   unpack) [ $# -ge 1 ] || die "usage: mmm unpack <archive>"; cmd_unpack "$@" ;;
   push) cmd_push "$@" ;;
   pull) cmd_pull "$@" ;;
+  verify) cmd_verify "$@" ;;
   query|q) cmd_query "$@" ;;
   ask|a) cmd_ask "$@" ;;
   links) cmd_links "$@" ;;
   tidy) cmd_tidy "$@" ;;
   harvest) cmd_harvest "$@" ;;
+  weekly) cmd_weekly "$@" ;;
+  next) need node git claude; MMM_HOME="$MMM_HOME" node "$MMM_BIN/mmm-next.mjs" "$@" ;;
   import) [ $# -ge 1 ] || die "usage: mmm import <file-or-folder>"; cmd_import "$@" ;;
   git) need git; store_git "$@" ;;
   -h|--help|help) usage ;;

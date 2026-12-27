@@ -133,7 +133,7 @@ check "a hand-written copilot file is left alone" '[ "$(cat "$M/.copilot/copilot
 
 echo "-- domain delivery: a real 'mmm pack --domain' archive, unpacked through the installer --"
 # hand-built store (like the seed archive above), but shaped as a delivery: a rootless domain
-# (the common "hand this to a colleague" case -- see developer-advocate in the real rollout) with
+# (the common "hand this to a colleague" case -- see oss in the real rollout) with
 # one member project and one project deliberately left OUT, to prove --domain really excludes it
 S2="$T/store2"; mkdir -p "$S2/global" "$S2/domains/delivery-test" "$S2/projects/member" "$S2/projects/outsider"
 printf '# Wiki Index\n\n' > "$S2/global/index.md"

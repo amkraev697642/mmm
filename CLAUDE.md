@@ -33,6 +33,14 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   Identity: `registry.json`'s top-level `identity` ({name, email}) is the default and `domains[d].identity`
   overrides it; `init`/`doctor` apply it as repo-local git config and install an untracked pre-commit hook
   that runs `mmm identity`. Scoped packs strip it so a recipient never inherits your email.
+  `verify` runs the project's `registry.json` `verify` command (`none` = no tests; a run with zero
+  tests fails); `init` asks for it, `doctor` warns when it is missing.
+- **`bin/mmm-weekly.mjs`** (`mmm weekly`) — report only: budget, scored open tasks, goals and an
+  upstream review, configured by `registry.json` `weekly`; `--install` adds a launchd job.
+- **`bin/mmm-next.mjs`** (`mmm next`) — picks a project's best open task and runs `claude -p "/goal …"`
+  in a worktree under `~/.mmm-next`, with no git credentials; leaves an uncommitted diff and a report.
+- **`bin/mmm-tasks.mjs`** — the one task picker `weekly` and `next` share: eligible projects, open
+  tasks, and the score (the model answers yes/no, code adds the points).
 - **`bin/mmm-query.py`** / **`bin/mmm-doctor.py`** / **`bin/mmm-links.py`** — stdlib-only Python 3 (no pip installs).
   `mmm-query.py` is `rg --json` with wiki-structure awareness (frontmatter hits ranked over
   body hits, results grouped by page). `mmm-doctor.py` does structural checks: broken
@@ -43,8 +51,10 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   Code's hook JSON contract (stdin JSON in, `{continue: true, ...}` JSON out on stdout).
   Symlinked by `install.sh` into `~/.claude/hooks/` and registered in `~/.claude/settings.json`.
   See `hooks/README.md` for the manual-registration JSON if `install.sh` can't merge safely.
-  - `wiki-brief.mjs` (`SessionStart`) — ≤10-line session brief: page count, current project's
-    open tasks, pointer to the relevant `index.md`.
+  - `git-host-guard.mjs` (`PreToolUse`, matcher `Bash`) — refuses writes to a git host.
+  - `wiki-brief.mjs` (`SessionStart`) — ≤10-line session brief for the agent: page count, current
+    project's open tasks, pointer to the relevant `index.md`; open tasks also go to the user
+    (`systemMessage`), and in `$HOME` an overview across projects.
   - `wiki-recall.mjs` (`PostToolUse`, matcher `Read|Edit|Write|MultiEdit`) — one-line pointer
     to a page whose `applies_to:` globs or `sources:` match the touched file, once per session.
   - `plan-tax-mark.mjs` (`PostToolUse`, matcher `ExitPlanMode`) — marks that a plan-mode task
@@ -52,7 +62,8 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   - `plan-tax-collect.mjs` (`Stop`) — nags once if nothing under `~/.mmm` changed since the
     debt was marked ("paid" = any file mtime under `~/.mmm` newer than the mark).
   - `session-harvest.mjs` (`SessionEnd`) — one detached `claude -p --model haiku` call
-    (`--harvest`, never blocks exit) harvests findings into the tier's `log.md` and shell
+    (`--harvest`, never blocks exit) harvests findings and judgment calls into the
+    project's `log.md` (nothing when unregistered) and shell
     tricks into `global/terminal-fu/log.md`. `MMM_HARVESTING=1` stops the nested call's own
     SessionEnd from recursing. `mmm harvest [--since 30d]` backfills past transcripts.
 - **`install.sh`** — POSIX `sh` on purpose (piped through `sh`, which is `dash` on many
@@ -120,6 +131,7 @@ stdin JSON.
 
 ## Working in this repo
 
+- Security rules: `docs/SECURITY.md`.
 - Read the function you're closest to touching before adding a new one alongside it — the
   codebase is deliberately small and flat (one file per concern), not a framework.
 - Don't add a dependency or package manager for what a stdlib call or an already-common CLI

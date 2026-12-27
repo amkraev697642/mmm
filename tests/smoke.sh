@@ -85,6 +85,27 @@ nodeps q zebracorn >"$T/q.out" || fail "query exited non-zero"
 grep -q "smoke-page" "$T/q.out" || fail "query did not find the page: $(cat "$T/q.out")"
 ok "q finds a page without rsync/7z/claude on PATH"
 
+# a quoted phrase with no exact hit falls back to requiring each word
+nodeps q "lives zebracorn" >"$T/q.out" 2>"$T/q.err" || fail "phrase fallback exited non-zero"
+grep -q "smoke-page" "$T/q.out" && grep -q "no exact phrase match" "$T/q.err" || fail "phrase fallback did not find the page"
+ok "q retries an unmatched phrase as separate words"
+
+# doctor warns on two pages sharing a name
+mkdir -p "$global/sub"; cp "$global/smoke-page.md" "$global/sub/smoke-page.md"
+nodeps doctor >"$T/doctor.out" || true
+grep -q "pages sharing a name" "$T/doctor.out" || fail "doctor missed a duplicate page name"
+rm -r "$global/sub"
+ok "doctor warns on duplicate page names"
+
+# doctor warns when an installed machine lacks a shipped hook or has an old CLAUDE.md block
+mkdir -p "$HOME/.claude"
+echo '{"hooks":"wiki-brief.mjs"}' > "$HOME/.claude/settings.json"
+printf '# >>> mmm >>>\nold\n# <<< mmm <<<\n' > "$HOME/.claude/CLAUDE.md"
+nodeps doctor >"$T/doctor.out" || { cat "$T/doctor.out"; fail "a stale install should only warn"; }
+grep -q "hook session-harvest.mjs is not installed" "$T/doctor.out" && grep -q "out of date" "$T/doctor.out" || fail "doctor missed a stale install"
+rm -r "$HOME/.claude"
+ok "doctor warns on a stale install"
+
 # q --json prints valid JSON
 nodeps q zebracorn --json | python3 -c 'import json,sys; json.load(sys.stdin)' \
   || fail "q --json is not valid JSON"
@@ -145,6 +166,7 @@ if command -v rsync >/dev/null 2>&1 && command -v 7z >/dev/null 2>&1; then
   # explicit password: an empty one makes 7z prompt on a controlling tty and hang
   mkdir -p "$HOME/.mmm/projects/demo/.omc/state"; : > "$HOME/.mmm/projects/demo/.omc/state/s.json"; : > "$HOME/.mmm/projects/demo/.DS_Store"; : > "$HOME/.mmm/projects/demo/.wiki-lock.lock"
   packout="$T/domain.7z"
+  mkdir -p "$HOME/.mmm/claude"; echo private > "$HOME/.mmm/claude/notes.md"
   MMM_PASSWORD=test "$MMM" pack --domain zzz --out "$packout" < /dev/null >"$T/pack.out" 2>&1 \
     || { cat "$T/pack.out"; fail "mmm pack --domain zzz"; }
   ok "pack --domain zzz writes an archive"
@@ -153,7 +175,7 @@ if command -v rsync >/dev/null 2>&1 && command -v 7z >/dev/null 2>&1; then
   extract="$T/domain-extract"; mkdir -p "$extract"
   7z x -ptest "$packout" -o"$extract" >/dev/null 2>&1 || fail "packed archive did not open with the password"
   [ -f "$extract/domains/zzz/note.md" ] || fail "packed archive missing the domain's own page"
-  [ -f "$extract/global/index.md" ] || fail "packed archive should ship global by default"
+  [ ! -e "$extract/global" ] && [ ! -e "$extract/claude" ] || fail "a scoped pack must not ship global or claude/ unasked"
   [ -d "$extract/projects/demo" ] || fail "packed archive missing the domain's member project"
   [ ! -e "$extract/projects/other" ] || fail "packed archive leaked a project outside the domain"
   [ -z "$(find "$extract" \( -name .DS_Store -o -name .omc -o -name '*.lock' \))" ] || fail "packed archive carries runtime litter"
@@ -162,7 +184,14 @@ if command -v rsync >/dev/null 2>&1 && command -v 7z >/dev/null 2>&1; then
     || fail "packed registry should list only the zzz domain: $(cat "$extract/registry.json")"
   jq -e '(.projects | keys) == ["demo"]' "$extract/registry.json" >/dev/null \
     || fail "packed registry leaked a project outside the domain: $(cat "$extract/registry.json")"
-  ok "pack --domain zzz ships only that domain's wiki + members + global, registry trimmed to match"
+  ok "pack --domain zzz ships only that domain's wiki + members, registry trimmed to match"
+
+  MMM_PASSWORD=test "$MMM" pack --domain zzz --with-global --out "$T/wg.7z" < /dev/null >"$T/pack.out" 2>&1 \
+    || { cat "$T/pack.out"; fail "mmm pack --with-global"; }
+  7z x -ptest "$T/wg.7z" -o"$T/wg-x" >/dev/null 2>&1 || fail "--with-global pack did not open"
+  [ -f "$T/wg-x/global/index.md" ] && [ -f "$T/wg-x/claude/notes.md" ] || fail "--with-global should ship global and claude/"
+  ok "pack --with-global ships global and claude/"
+  rm -r "$HOME/.mmm/claude"
 
   MMM_PASSWORD=test "$MMM" pack --global --out "$T/global.7z" < /dev/null >"$T/pack.out" 2>&1 \
     || { cat "$T/pack.out"; fail "mmm pack --global"; }
@@ -179,10 +208,10 @@ if command -v rsync >/dev/null 2>&1 && command -v 7z >/dev/null 2>&1; then
   printf -- '---\ntitle: Elsewhere\ncategory: test\ntags: [smoke]\nupdated: 2026-01-01\n---\nnot shipped\n' > "$HOME/.mmm/projects/other/elsewhere.md"
   printf -- '---\ntitle: Pointer\ncategory: test\ntags: [smoke]\nupdated: 2026-01-01\n---\nsee [[elsewhere]]\n' > "$HOME/.mmm/global/pointer.md"
   printf '\n- [[pointer]]\n' >> "$HOME/.mmm/global/index.md"; printf '\n- [[elsewhere]]\n' >> "$HOME/.mmm/projects/other/index.md"
-  MMM_PASSWORD=test "$MMM" pack --domain zzz --out "$T/dangle.7z" < /dev/null >"$T/dangle.out" 2>&1 && fail "pack shipped a link that would dangle"
+  MMM_PASSWORD=test "$MMM" pack --domain zzz --with-global --out "$T/dangle.7z" < /dev/null >"$T/dangle.out" 2>&1 && fail "pack shipped a link that would dangle"
   grep -q "\[\[elsewhere\]\] lives in 'other'" "$T/dangle.out" || { cat "$T/dangle.out"; fail "dangling link not reported"; }
   [ ! -e "$T/dangle.7z" ] || fail "an archive with a dangling link was written"
-  MMM_PASSWORD=test "$MMM" pack --domain zzz --project demo,other --out "$T/ok.7z" < /dev/null >/dev/null 2>&1 || fail "link resolves once its tier ships"
+  MMM_PASSWORD=test "$MMM" pack --domain zzz --with-global --project demo,other --out "$T/ok.7z" < /dev/null >/dev/null 2>&1 || fail "link resolves once its tier ships"
   ok "pack refuses [[links]] into tiers that do not ship"
   rm "$HOME/.mmm/global/pointer.md" "$HOME/.mmm/projects/other/elsewhere.md"
 else
@@ -336,6 +365,187 @@ if command -v rsync >/dev/null 2>&1; then
   ok "doctor fails when a project's domains disagree on the email"
 else
   echo "skip - identity (needs rsync)"
+fi
+
+# harvest writes to the transcript's own project, and nothing for an unregistered directory
+if command -v node >/dev/null 2>&1; then
+  H="$T/h"; mkdir -p "$H/.mmm/projects/a" "$H/.mmm/projects/b" "$T/hbin"
+  printf '{"projects":{"a":{"remote":"git@example.invalid:o/a.git"},"b":{"remote":"https://example.invalid/o/b"}}}' > "$H/.mmm/registry.json"
+  printf '#!/bin/sh\nprintf "## SESSION FINDINGS\\n- found\\n## JUDGMENT\\n- chose\\n"\n' > "$T/hbin/claude"; chmod +x "$T/hbin/claude"
+  for p in a b loose; do
+    mkdir -p "$H/src/$p"; git -C "$H/src/$p" init -q
+    [ "$p" = loose ] || git -C "$H/src/$p" remote add origin "https://example.invalid/o/$p.git"
+    printf '{"type":"user","cwd":"%s","message":{"content":"work on %s"}}\n' "$H/src/$p" "$p" > "$H/$p-session.jsonl"
+    for _ in 1 2; do HOME="$H" PATH="$T/hbin:$PATH" node "${MMM%/bin/mmm}/hooks/session-harvest.mjs" --harvest "$H/$p-session.jsonl" ""; done
+  done
+  for p in a b; do
+    [ "$(grep -c "session $p-sessio @1 | work on $p" "$H/.mmm/projects/$p/log.md")" = 1 ] || fail "harvest of $p missing or duplicated"
+    grep -q "### Judgment" "$H/.mmm/projects/$p/log.md" || fail "harvest of $p lost the judgment section"
+  done
+  printf '{"type":"user","cwd":"%s","message":{"content":"later work"}}\n' "$H/src/a" >> "$H/a-session.jsonl"
+  HOME="$H" PATH="$T/hbin:$PATH" node "${MMM%/bin/mmm}/hooks/session-harvest.mjs" --harvest "$H/a-session.jsonl" ""
+  grep -q "session a-sessio @2 | later work" "$H/.mmm/projects/a/log.md" || fail "a resumed session was not harvested from where it left off"
+  [ ! -e "$H/.mmm/global" ] || fail "harvest of an unregistered directory wrote to global"
+  printf '#!/bin/sh\nprintf "%%s" "$*" > "%s/prompt"\nprintf "## SESSION FINDINGS\\n- found\\n"\n' "$T" > "$T/hbin/claude"
+  printf '{"type":"user","cwd":"%s","message":{"content":"clone git+https://bot:s3cret@example.invalid/x.git"}}\n' "$H/src/b" >> "$H/b-session.jsonl"
+  HOME="$H" PATH="$T/hbin:$PATH" node "${MMM%/bin/mmm}/hooks/session-harvest.mjs" --harvest "$H/b-session.jsonl" ""
+  grep -q "git+https://example.invalid/x.git" "$T/prompt" && ! grep -rq s3cret "$T/prompt" "$H/.mmm" || fail "harvest passed a URL credential on"
+  ok "harvest keeps each project's findings apart and skips unregistered ones"
+
+  printf -- '- [ ] fix the thing\n' > "$H/.mmm/projects/a/tasks.md"
+  brief() { echo "{\"cwd\":\"$1\"}" | HOME="$H" node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs"; }
+  brief "$H/src/a" | jq -e '.systemMessage | contains("fix the thing")' >/dev/null || fail "a project with tasks did not show them"
+  brief "$H" | jq -e '.systemMessage | contains("a: 1")' >/dev/null || fail "home did not list projects with open tasks"
+  brief "$H/src/loose" | jq -e 'has("systemMessage") | not' >/dev/null || fail "an unregistered directory showed tasks"
+  echo "{\"cwd\":\"$H/src/a\",\"source\":\"compact\"}" | HOME="$H" node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs" | jq -e '(has("systemMessage") | not) and (.hookSpecificOutput.additionalContext | contains("fix the thing") and (contains("ask which") | not))' >/dev/null || fail "a compacted session asked what to do again"
+  ok "session start shows open tasks in a project and an overview in home"
+
+  git -C "$H/.mmm" init -q
+  echo '{}' | HOME="$H" MMM_HARVESTING=1 node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs" >/dev/null
+  ! git -C "$H/.mmm" rev-parse -q --verify HEAD >/dev/null || fail "a harvest session committed the store"
+  ok "a harvest session does not commit the store"
+fi
+
+if command -v git >/dev/null 2>&1; then
+  V="$T/v"; mkdir -p "$V"
+  want() { mkdir -p "$V/$1/$(dirname "$2")"; printf '%s\n' "$3" > "$V/$1/$2"; git -C "$V/$1" init -q
+    got=$(MMM_HOME="$V/store" "$MMM" verify --detect "$V/$1" | tail -1)
+    [ "$got" = "$4" ] || fail "verify detection for $1: got '$got', want '$4'"; }
+  want sh tests/smoke.sh true "bash tests/smoke.sh"
+  want mvn pom.xml '<project/>' "mvn clean verify"
+  want gradle gradlew true "./gradlew test"
+  want npm package.json '{"scripts":{"test":"node --test"}}' "npm test"
+  want make Makefile 'test:' "make test"
+  mkdir -p "$V/fl/test"; want fl pubspec.yaml 'sdk: flutter' "flutter analyze && flutter test"
+  r="$V/npm"; git -C "$r" remote add origin https://example.invalid/o/npm.git
+  MMM_HOME="$V/store" "$MMM" status >/dev/null
+  printf '{"searchRoots":[],"projects":{"npm":{"remote":"https://example.invalid/o/npm.git"}}}' > "$V/store/registry.json"
+  v() { MMM_HOME="$V/store" "$MMM" verify "$@"; }
+  v --set 'echo "Tests run: 3"' "$r" >/dev/null && v "$r" >/dev/null || fail "verify failed a passing run"
+  for bad in false 'echo "Tests are skipped."' 'echo mvn test' 'echo "# tests 0"'; do
+    v --set "$bad" "$r" >/dev/null; ! v "$r" >/dev/null || fail "verify passed: $bad"
+  done
+  v --set none "$r" >/dev/null; ! v "$r" >/dev/null || fail "verify claimed success for a project with no tests"
+  ok "verify detects the command, and fails on errors and on runs with no tests"
+fi
+
+# weekly: excluded work never reaches the model, upstream changes are reviewed once, the plan offer shows once
+if command -v node >/dev/null 2>&1; then
+  W="$T/w"; S="$W/.mmm"; mkdir -p "$S/projects/app" "$S/projects/secret" "$S/domains/v" "$W/bin"
+  g() { git -C "$1" -c user.name=t -c user.email=t@example.invalid "${@:2}"; }
+  git init -q "$W/up"; g "$W/up" commit -q --allow-empty -m first
+  git clone -q "$W/up" "$W/web"; base=$(git -C "$W/web" rev-parse --short=9 HEAD)
+  g "$W/up" commit -q --allow-empty -m "new upstream thing"
+  jq -n --arg w "$W/web" --arg b "$base" '{projects: {app: {remote: "https://example.invalid/o/app", domains: ["v"]}, secret: {remote: "x", domains: ["closed"]}},
+    weekly: {excludeDomains: ["closed"], reviewPage: "domains/v/review.md", web: [{path: $w, ref: "origin/HEAD", reviewed: $b, feeds: ["app"]}]}}' > "$S/registry.json"
+  printf -- '- [ ] public task\n' > "$S/projects/app/tasks.md"; printf -- '- [ ] hidden task\n' > "$S/projects/secret/tasks.md"
+  printf -- '---\ntitle: r\n---\nold\n' > "$S/domains/v/review.md"
+  cat > "$W/bin/claude" <<'STUB'
+#!/bin/sh
+in=$(cat); printf '%s\n' "$in" >> "$HOME/prompts"
+case "$in" in
+  "Judge each"*) echo '[{"id":"app#1","small":true,"why":"tiny"}]' ;;
+  *) printf -- '---\ntitle: r\n---\nnew\n' ;;
+esac
+STUB
+  chmod +x "$W/bin/claude"
+  wk() { HOME="$W" MMM_HOME="$S" PATH="$W/bin:$PATH" MMM_USAGE_JSON='{"weeklyPercent":40}' node "${MMM%/bin/mmm}/bin/mmm-weekly.mjs" "$@"; }
+  wk >/dev/null || fail "weekly run failed"
+  grep -q "60% of the weekly budget left" "$S/domains/personal/weekly-report.md" || fail "weekly report lost the budget"
+  grep -q "| 1 | app#1 | public task" "$S/domains/personal/weekly-report.md" && grep -q "mmm next --task 1" "$S/domains/personal/weekly-report.md" || fail "weekly did not score and pick the task"
+  grep -q "public task" "$W/prompts" && ! grep -q "hidden task" "$W/prompts" || fail "weekly sent excluded tasks to the model"
+  grep -q "new upstream thing" "$W/prompts" && grep -q '^new$' "$S/domains/v/review.md" || fail "weekly did not review upstream changes"
+  : > "$W/prompts"; wk >/dev/null; ! grep -q "new upstream thing" "$W/prompts" || fail "weekly reviewed the same commits twice"
+  git -C "$W" init -q app; git -C "$W/app" remote add origin https://example.invalid/o/app
+  offer() { echo "{\"cwd\":\"$W/app\"}" | HOME="$W" node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs" | jq -r '.systemMessage // ""'; }
+  offer | grep -q "plan the week" || fail "the plan offer did not show"
+  ! offer | grep -q "plan the week" || fail "the plan offer showed twice"
+  ok "weekly report leaves excluded work out, reviews upstream once and offers planning once"
+fi
+
+# next: picks a task, refuses excluded projects, runs in a worktree without credentials
+if command -v node >/dev/null 2>&1; then
+  N="$T/n"; S="$N/.mmm"; mkdir -p "$S/projects/app" "$S/projects/secret" "$N/bin" "$N/src"
+  for p in app secret; do
+    git init -q "$N/src/$p"; git -C "$N/src/$p" remote add origin "https://example.invalid/o/$p"
+    git -C "$N/src/$p" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m first
+    printf -- '## To Implement\n- [ ] first thing\n- [ ] second thing\n## To Test\n- [ ] on a phone\n' > "$S/projects/$p/tasks.md"
+  done
+  printf '{"projects":{"app":{"remote":"https://example.invalid/o/app","verify":"echo Tests run: 1"},"secret":{"remote":"https://example.invalid/o/secret","domains":["closed"]}},"weekly":{"excludeDomains":["closed"]}}' > "$S/registry.json"
+  cat > "$N/bin/claude" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *--permission-mode*) env > "$HOME/run.env"; echo "$*" > "$HOME/run.prompt"; echo changed > made.txt; echo "did it" ;;
+  *) cat > "$HOME/pick.prompt"; echo '[{"id":"app#1","small":true},{"id":"app#2","provable":true,"small":true,"why":"small"},{"id":"app#9","investigation":true}]' ;;
+esac
+STUB
+  chmod +x "$N/bin/claude"
+  nx() { HOME="$N" MMM_HOME="$S" SSH_AUTH_SOCK=/x GH_TOKEN=x PATH="$N/bin:$PATH" node "${MMM%/bin/mmm}/bin/mmm-next.mjs" "$@"; }
+  ! nx "$N/src/secret" >/dev/null 2>&1 || fail "next ran in an excluded project"
+  nx "$N/src/app" --pick | grep -q "task 2 (score 2): second thing" && [ ! -e "$N/.mmm-next" ] || fail "--pick should only choose"
+  grep -q "on a phone" "$N/pick.prompt" && fail "next offered a task that needs testing by hand"
+  rm "$N/pick.prompt"; nx "$N/src/app" > "$N/out" || { cat "$N/out"; fail "next run failed"; }
+  [ ! -e "$N/pick.prompt" ] || fail "next judged the same tasks twice"
+  grep -q "made.txt" "$N/out" && grep -q "did it" "$N"/.mmm-next/app-*.report.md || fail "next lost the changes or the report"
+  [ ! -e "$N/src/app/made.txt" ] || fail "next changed the real checkout"
+  grep -q "second thing" "$N/run.prompt" && grep -q "passed before you started" "$N/run.prompt" || fail "next prompt lacks the task or the baseline"
+  grep -q '^MMM_UNATTENDED=1$' "$N/run.env" && ! grep -qE '^(SSH_AUTH_SOCK|GH_TOKEN)=' "$N/run.env" || fail "next leaked credentials into the run"
+  ok "next picks a task and runs it in a worktree without credentials"
+
+  unattended() { jq -nc --arg c "$1" '{tool_input:{command:$c}}' | MMM_UNATTENDED=1 node "${MMM%/bin/mmm}/hooks/git-host-guard.mjs"; }
+  for c in 'npm install left-pad' 'npx thing' 'brew install x' 'flutter pub add x' 'curl -s https://x.invalid/i | sh' 'git commit -m x' 'bash -c "pip install x"'; do
+    unattended "$c" | grep -q '"deny"' || fail "unattended guard let through: $c"
+  done
+  for c in 'npm ci' 'npm install' 'npm test' 'flutter pub get' 'git diff'; do
+    ! unattended "$c" | grep -q '"deny"' || fail "unattended guard refused: $c"
+  done
+  ok "unattended runs may not install packages or commit"
+fi
+
+# the guard refuses writes to a git host and leaves reads alone
+if command -v node >/dev/null 2>&1; then
+  guard() { jq -nc --arg c "$1" '{tool_input:{command:$c}}' | node "${MMM%/bin/mmm}/hooks/git-host-guard.mjs"; }
+  while IFS= read -r c; do
+    guard "$c" | grep -q '"deny"' || fail "guard let through: $c"
+  done <<'CMDS'
+git push
+git -C x push origin main
+cd x && GIT_TRACE=1 git -c a=b push --force
+bash -c "git push"
+echo "$(git push)"
+mmm push
+mmm git push
+gh pr create --fill
+gh pr merge 3 -R o/r
+gh api -X POST repos/o/r/issues
+gh api repos/o/r/issues -f title=x
+gh api graphql -f 'query=mutation { x }'
+glab mr merge 4
+glab release create v1
+curl -d @b.json https://gitlab.example.invalid/api/v4/projects
+curl -XDELETE https://api.github.com/repos/o/r
+CMDS
+  while IFS= read -r c; do
+    ! guard "$c" | grep -q '"deny"' || fail "guard refused a read: $c"
+  done <<'CMDS'
+git fetch --all
+git stash push -m x
+git log --grep push
+git commit -m "document git push"
+rg 'git push' docs
+# git push
+gh pr view 3
+gh -R o/r pr list
+gh api repos/o/r --jq .name
+gh api graphql -f 'query={ viewer { login } }'
+gh auth status
+glab mr list
+curl -sS https://api.github.com/repos/o/r
+curl -d x=1 https://example.invalid/api
+CMDS
+  ! guard "$(printf 'cat > f <<EOF\ngit push\nEOF\n')" | grep -q '"deny"' || fail "guard refused a heredoc that only writes text"
+  guard "$(printf 'bash <<EOF\ngit push\nEOF\n')" | grep -q '"deny"' || fail "guard let a heredoc fed to a shell through"
+  ok "guard refuses git host writes and allows reads"
 fi
 
 echo "smoke: all $pass checks passed"
