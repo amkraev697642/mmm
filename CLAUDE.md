@@ -81,16 +81,15 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   Cursor the same wiki-routing awareness Claude Code gets from `CLAUDE.md` + hooks, since
   Cursor has no MCP access to the wiki paths.
 - **`content-rules.md`** — the actual rules every wiki page follows (page format, placement
-  rule, `tasks.md` convention). `mmm import`'s prompt, `mmm init`'s index-seeding, and
-  `mmm-doctor.py`'s checks all point back here rather than duplicating it. Marked draft,
-  flagged for review once used a few times.
+  rule, `tasks.md` convention). The `mmm import`/`mmm tidy` prompts, agent instructions and MCP
+  `mmm_write` point here rather than duplicating it.
 
 ## Key design points
 
 - **Two roots, deliberately**: `~/mmm` (tool, no data) vs `~/.mmm` (data, private). `mmm pack`
   only ever archives `~/.mmm`.
-- **`~/.mmm` is a local git repo** (`snapshot()` in `bin/mmm`, `snapshot()` in
-  `wiki-brief.mjs`): committed at session start and before pack/unpack, never pushed. `.git` is
+- **`~/.mmm` is a local git repo** (`snapshot()` in `bin/mmm`, which the hooks and MCP
+  server call): committed at session start and end and before pack/unpack (`mmm snapshot`), never pushed. `.git` is
   not archived by pack and is skipped by every tree walk (plan-tax "paid" check, page count).
 - **Registry keyed by git remote** (compared via `remote_id()`/`remoteId()`, so ssh and https spellings of one repo match; an ssh host alias does not), not filesystem path — `resolve_path()` in `bin/mmm` walks
   `searchRoots` to relocate a project if its cached `pathHint` no longer matches. A second

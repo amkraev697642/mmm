@@ -124,6 +124,11 @@ check "local project kept" 'jq -e ".projects.mine" "$M/.mmm/registry.json" >/dev
 check "archive projects added" 'jq -e ".projects.proj and .projects.gone" "$M/.mmm/registry.json" >/dev/null'
 check "searchRoots kept" '[ "$(jq -r ".searchRoots[0]" "$M/.mmm/registry.json")" = "~/code" ]'
 check "no ~/.copilot, nothing created" '[ ! -e "$M/.copilot" ]'
+jq '.weekly = {reviewPage: "r.md"}' "$M/.mmm/registry.json" > "$M/reg" && cp "$M/reg" "$M/.mmm/registry.json"
+HOME="$M" PATH="$T/withdeps" "$ROOT/bin/mmm" forget gone > "$M/out" 2>&1
+HOME="$M" PATH="$T/withdeps" MMM_PASSWORD=test "$ROOT/bin/mmm" unpack "$H/seed.7z" < /dev/null > "$M/out" 2>&1 || true
+check "a forgotten project stays forgotten after unpack" 'jq -e "(.projects | has(\"gone\") | not) and .forgotten == [\"gone\"] and .projects.proj" "$M/.mmm/registry.json" >/dev/null'
+check "unpack keeps the other registry settings" '[ "$(jq -r .weekly.reviewPage "$M/.mmm/registry.json")" = r.md ]'
 mkdir -p "$M/.copilot"
 HOME="$M" PATH="$T/withdeps" MMM_PASSWORD=test "$ROOT/bin/mmm" unpack "$H/seed.7z" < /dev/null > "$M/out" 2>&1 || true
 check "~/.copilot present: global instructions linked" '[ -L "$M/.copilot/copilot-instructions.md" ] && grep -q "mmm q" "$M/.copilot/copilot-instructions.md"'

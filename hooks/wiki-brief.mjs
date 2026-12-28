@@ -3,9 +3,12 @@
 // Open tasks also go to systemMessage, which the user sees, so the session starts by picking one.
 import { readFileSync, readdirSync, statSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { execSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { execSync, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { remoteId } from './remote-id.mjs';
+
+const MMM_CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'mmm');
 
 let input = '';
 process.stdin.on('data', (d) => { input += d; });
@@ -91,15 +94,11 @@ function overview(mmmData) {
   return open.length ? ['mmm projects with open tasks:', ...open.map(([key, n]) => `  ${key}: ${n}`)].join('\n') : '';
 }
 
-// a restore point before this session's agent touches anything -- the same commit `mmm git log`
-// shows, so a page clobbered mid-session is one `mmm git checkout` away
+// a restore point before this session's agent touches anything, so a clobbered page is one `mmm git checkout` away
 function snapshot(mmmData) {
   if (!existsSync(join(mmmData, '.git'))) return;
-  const git = (args) => execSync(`git -C "${mmmData}" -c user.name=mmm -c user.email=mmm@localhost ${args}`,
-    { stdio: ['ignore', 'pipe', 'ignore'] });
   try {
-    git('add -A');
-    try { git('diff --cached --quiet'); } catch { git('commit -q -m "mmm: before session"'); }
+    execFileSync(MMM_CLI, ['snapshot'], { stdio: 'ignore', env: { ...process.env, MMM_HOME: mmmData } });
   } catch { /* a locked index or broken repo must never block a session start */ }
 }
 

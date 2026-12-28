@@ -5,6 +5,8 @@
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export GIT_CONFIG_NOSYSTEM=1
+# `mmm next` runs these suites with it set, which would turn the guard's attended cases into unattended ones
+unset MMM_UNATTENDED
 
 # mkbin <dirname> <hidden-cmd>...: builds $T/<dirname>, a PATH dir symlinking every real command
 # already on PATH except the ones named -- proves the caller's invocation doesn't secretly need

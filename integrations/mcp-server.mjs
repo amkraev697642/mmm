@@ -53,10 +53,8 @@ let snapshotted = false;
 function snapshot() {
   if (snapshotted || !existsSync(join(MMM_HOME, '.git'))) return;
   snapshotted = true;
-  const git = (...a) => execFileSync('git', ['-C', MMM_HOME, '-c', 'user.name=mmm', '-c', 'user.email=mmm@localhost', ...a], { stdio: 'ignore' });
   try {
-    git('add', '-A');
-    try { git('diff', '--cached', '--quiet'); } catch { git('commit', '-q', '-m', 'mmm: before MCP writes'); }
+    execFileSync(MMM_CLI, ['snapshot', 'before MCP writes'], { stdio: 'ignore', env: { ...process.env, MMM_HOME } });
   } catch { /* history is a nicety; never block the write over it */ }
 }
 

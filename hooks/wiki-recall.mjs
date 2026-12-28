@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// PostToolUse(Read|Edit|Write|MultiEdit): the SessionStart brief can't know which files a session
+// PostToolUse(Read|Edit|Write|MultiEdit, Bash): the SessionStart brief can't know which files a session
 // will touch, so this points at the page covering a file at the moment it's touched -- a page
 // covers the files matched by its `applies_to:` globs or cited in its `sources:`. One line, only
 // a pointer (never a page body), and each page at most once per session.
-// A new source file also gets asked what it reuses.
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+// A new source file also gets asked what it reuses, one written by a shell command included.
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
 import { execSync } from 'node:child_process';
@@ -27,7 +27,36 @@ function done(context) {
   process.stdout.write(JSON.stringify(out));
 }
 
+const reuse = (rel) => `[mmm] new file ${rel}: what did you search for to reuse? Say "Reuse: X; extracting: Y", or what you searched. If it imitates an existing file, extract the shared part instead.`;
+const isSource = (rel) => SOURCE.test(rel) && !TEST.test(rel);
+
+// a command names no file: look for fresh untracked sources where it ran and wherever it cd'ed
+function runShell(data) {
+  const command = data.tool_input?.command || '';
+  const dirs = [data.cwd, ...[...command.matchAll(/(?:^|[;&|]\s*)cd\s+([^\s;&|)]+)/gm)].map((m) => unquote(m[1]).replace(/^~/, homedir()))];
+  const roots = new Set(dirs.filter((d) => d && existsSync(d)).map((d) => git('rev-parse --show-toplevel', d)).filter((r) => r && !r.startsWith(mmmData)));
+  const state = loadState(data.session_id);
+  const asked = (state.asked ||= []);
+  const fresh = [];
+  for (const root of roots) {
+    for (const rel of git('ls-files --others --exclude-standard', root).split('\n')) {
+      const file = join(root, rel);
+      if (!rel || !isSource(rel) || asked.includes(file) || Date.now() - born(file) > 10 * 60_000) continue;
+      asked.push(file);
+      fresh.push(rel);
+    }
+  }
+  if (!fresh.length) return done();
+  saveState(state);
+  done(reuse(fresh.slice(0, 3).join(', ')));
+}
+
+function born(file) {
+  try { return statSync(file).birthtimeMs; } catch { return 0; }
+}
+
 function run(data) {
+  if (data.tool_name === 'Bash') return runShell(data);
   const file = data.tool_input?.file_path;
   if (!file || file.startsWith(mmmData)) return done();
 
@@ -35,9 +64,7 @@ function run(data) {
   if (!root) return done();
   const rel = relative(root, file);
   const notes = [];
-  if (data.tool_response?.type === 'create' && SOURCE.test(rel) && !TEST.test(rel)) {
-    notes.push(`[mmm] new file ${rel}: what did you search for to reuse? Say "Reuse: X; extracting: Y", or what you searched. If it imitates an existing file, extract the shared part instead.`);
-  }
+  if (data.tool_response?.type === 'create' && isSource(rel)) notes.push(reuse(rel));
   if (!existsSync(mmmData)) return done(notes.join('\n'));
   const remote = git('remote get-url origin', root);
   const key = projectKey(remote);

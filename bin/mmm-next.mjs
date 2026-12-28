@@ -71,6 +71,8 @@ if (hasVerify) {
   const before = spawnSync(MMM, ['verify', tree], { encoding: 'utf8', env });
   baseline = before.status === 0 ? '`mmm verify` passed before you started.' : `\`mmm verify\` ALREADY FAILED before you started:\n${before.stdout.slice(-2000)}`;
   console.log(`mmm next: verify ${before.status === 0 ? 'passes' : 'already fails'}`);
+  // staged, so `git diff` and the apply command leave out what verify itself rewrote (lockfiles)
+  git(tree, 'add', '-A');
 }
 
 const done = `${hasVerify ? '`mmm verify` passes and reports tests run' : 'the change is checked as far as possible without a test suite'}, or the task is investigation only and your final answer settles it, or you reached a decision only the owner can make and stated it; or stop after ${TURNS} turns`;
@@ -83,7 +85,7 @@ const result = spawnSync('claude', ['-p', prompt, '--permission-mode', 'auto'], 
 writeFileSync(log, `# ${key}: ${task}\n\n${result.stdout || '(no output)'}\n`);
 console.log(result.stdout || '');
 git(tree, 'add', '-N', '.'); // intent-to-add, or the review and apply diffs below leave out new files
-const changed = git(tree, 'status', '--short');
+const changed = git(tree, 'status', '--short').split('\n').filter((l) => !/^[AMD]  /.test(l)).join('\n');
 console.log(`mmm next: ${result.status === 0 ? 'finished' : `claude exited ${result.status}`}
 mmm next: report ${log}
 ${changed ? `mmm next: uncommitted changes:\n${changed}\n  review:  git -C ${tree} diff\n  apply:   git -C ${tree} diff | git -C ${root} apply\n` : 'mmm next: no files changed\n'}  discard: git -C ${root} worktree remove --force ${tree}`);

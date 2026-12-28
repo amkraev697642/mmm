@@ -1,16 +1,18 @@
 # mmm content rules
 
 The rules every wiki page in `~/.mmm` follows — part of the tool, not the data, since they're
-generic rules, not this user's personal content. `mmm import`, `mmm init`'s seeding step, and
-`mmm doctor`'s checks all point back here rather than each carrying their own copy.
+generic rules, not this user's personal content. `mmm import`, `mmm tidy`, the agent instructions
+and the MCP `mmm_write` tool point here; `mmm doctor` checks the structural rules.
 
 ## Page format
-- Bite-sized: ~150 lines, one topic per page.
+- Bite-sized: one topic per page, at most 150 lines (`mmm doctor` fails a longer one).
 - YAML frontmatter: `title`, `category`, `tags`, `updated` at minimum (`updated` as
   `YYYY-MM-DD`, bumped whenever the page's facts change, since doctor dates pages by it).
+  Extra keys written by other tools are fine.
 - Optional, project pages: `sources:` — the repo files (relative to the repo root, `path:line`
   allowed) the page's claims come from. `mmm doctor` warns once a cited file is deleted or has
   commits newer than `updated`; re-read the code, then fix the page or just bump `updated`.
+  Repo paths only: a session id or URL there is reported as a missing file.
 - Optional: `applies_to:` — globs relative to a repo root (`["src/billing/**", "*.sql"]`). The
   recall hook points the agent at the page when it touches a matching file (files in `sources:`
   count too). Use it for pages that should be read *before* editing that code.
@@ -19,6 +21,8 @@ generic rules, not this user's personal content. `mmm import`, `mmm init`'s seed
 - Cross-link with `[[slug]]` (resolves by bare filename stem, globally unique across the whole
   tree — don't use `[[index]]`, every tier has one and it can't disambiguate; link to `index.md`
   files with a real `[text](path/to/index.md)` link instead).
+- No credentials: say where one is kept, never its value. `mmm doctor` fails on credential-shaped
+  strings, and `mmm pack` then refuses to write an archive.
 - Paths are relative, never absolute: repo-relative (`bin/mmm`), store-relative
   (`projects/<key>/…`), or home-relative (`~/.mmm`). The store travels with `mmm pack` to
   machines with other usernames and other checkout locations, so `/Users/<name>/…` is wrong
@@ -27,9 +31,9 @@ generic rules, not this user's personal content. `mmm import`, `mmm init`'s seed
 ## Before writing
 - Check whether an existing page already covers the topic — update it instead of creating a new
   one. `mmm query` is the fast way to check.
-- No page-count headers in any `index.md` — a hand-maintained count with no automated
-  enforcement just goes stale and misleads. `mmm doctor` checks referential completeness
-  (every file has an index row, every row has a file) instead.
+- Give every top-level page of a tier, `tasks.md` included, a one-line row in that tier's
+  `index.md`. `mmm doctor` warns on an unmentioned page and fails on a link to a missing file.
+- No page-count headers in any `index.md` — a hand-maintained count goes stale and misleads.
 - No wiki-editorial meta-commentary in page content ("extracted from...", "moved from...",
   "this used to say..."). Git and each tier's `log.md` already own that history — a page states
   current facts, not how it got that way.
@@ -40,9 +44,14 @@ generic rules, not this user's personal content. `mmm import`, `mmm init`'s seed
 - **`plans/`** — a design document worth keeping. Distinct from Claude Code's own ephemeral
   `~/.claude/plans/*.md`; this is the subset promoted to durable knowledge.
 
-Both are exempt from the line budget. `plans/` is additionally exempt from the `[[link]]`
-resolution check, since a design doc may use `[[...]]` to illustrate the syntax itself rather
-than as a real link.
+Both are exempt from the line budget. `plans/` is additionally exempt from the link checks,
+since a design doc may use `[[...]]` to illustrate the syntax itself rather than as a real link.
+
+## Files that are not pages
+- `log.md` — one per tier, append-only notes (session harvest writes here). No frontmatter,
+  budget or link checks. `mmm tidy` folds what is worth keeping into pages.
+- `index.md` — the tier's table of contents. No frontmatter or budget.
+- `memory/` (Claude Code's auto memory) and `skills/` (skill files) keep their own frontmatter.
 
 ## Placement rule
 Would this help on a project outside this one's domain(s) too, or is it unrelated to any domain?
@@ -63,8 +72,14 @@ line rather than rewriting the old one. Write only what the person said or confi
 anything inferred as inferred.
 
 ## `tasks.md`
-One per project, named exactly `tasks.md` (not `<project>-tasks.md` — a real inconsistency this
-rule is written down specifically to prevent from recurring). Two sections only: `## To
-Implement`, `## To Test`. One line per item, `- [ ]` checkbox, link out to the detailed page
-instead of inlining narrative. `(JIRA: KEY-123)` inline once a ticket exists — never fabricate a
-ticket URL/key.
+One per project, named exactly `tasks.md`, not `<project>-tasks.md`. No frontmatter needed. Two
+sections only, in this order: `## To Implement`, `## To Test`. One line per item, `- [ ]`
+checkbox, link out to the detailed page instead of inlining narrative. `(JIRA: KEY-123)` inline
+once a ticket exists — never fabricate a ticket URL/key.
+
+The session brief, `mmm weekly` and `mmm next` read only the checkbox's own line, so a wrapped
+continuation is lost. `weekly` and `next` pick only from above `## To Test`.
+
+## `goals.md`
+Optional, `projects/<key>/goals.md` or `domains/personal/goals.md`. `mmm weekly` reports each
+line starting `- ` or `1. ` as a goal, except one that starts with a `[[link]]`.

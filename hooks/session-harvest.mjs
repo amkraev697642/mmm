@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// SessionEnd: one haiku call per session pulls durable findings and judgment calls (-> the project's log.md) and reusable
+// SessionEnd: commits the store for this session, after one haiku call that pulls durable findings and judgment calls (-> the project's log.md) and reusable
 // shell tricks (-> global/terminal-fu/log.md) out of the transcript. Promotion to real pages
 // stays with `mmm tidy` -- placement is a judgment call, this is just the inbox.
 //
@@ -25,6 +25,9 @@ const [, , mode, ...rest] = process.argv;
 
 if (mode === '--harvest') {
   runHarvest(rest[0], rest[1] || null);
+} else if (mode === '--session-end') {
+  if (countTurns(rest[0]) >= MIN_TURNS) runHarvest(rest[0], rest[1] || null);
+  commitSession(rest[0]);
 } else {
   hookMode();
 }
@@ -40,13 +43,25 @@ function hookMode() {
     if (process.env.MMM_HARVESTING === '1') return done(); // this SessionEnd is the nested claude -p's own
     if (!existsSync(MMM_DATA)) return done();
     if (!data.transcript_path || !existsSync(data.transcript_path)) return done();
-    if (countTurns(data.transcript_path) < MIN_TURNS) return done();
 
-    const child = spawn(process.execPath, [SELF, '--harvest', data.transcript_path, data.cwd || ''],
+    const child = spawn(process.execPath, [SELF, '--session-end', data.transcript_path, data.cwd || ''],
       { detached: true, stdio: 'ignore' });
     child.unref();
     done();
   });
+}
+
+function sessionId(transcriptPath) {
+  return basename(transcriptPath, '.jsonl').slice(0, 8);
+}
+
+// after the harvest, so its notes land in this session's commit
+function commitSession(transcriptPath) {
+  if (!existsSync(join(MMM_DATA, '.git'))) return;
+  try {
+    execFileSync(join(dirname(SELF), '..', 'bin', 'mmm'), ['snapshot', '--session', sessionId(transcriptPath)],
+      { stdio: 'ignore', env: { ...process.env, MMM_HOME: MMM_DATA } });
+  } catch { /* the next session start picks the changes up */ }
 }
 
 function countTurns(transcriptPath) {
@@ -61,7 +76,7 @@ function countTurns(transcriptPath) {
 
 function runHarvest(transcriptPath, cwd) {
   if (!transcriptPath || !existsSync(transcriptPath)) return;
-  const id = basename(transcriptPath, '.jsonl').slice(0, 8);
+  const id = sessionId(transcriptPath);
   const lines = redact(readFileSync(transcriptPath, 'utf8')).split('\n').filter(Boolean);
   // sessions are resumed for days: each note says how far it read, and the next one starts there
   const from = Math.max(0, ...noted(id));

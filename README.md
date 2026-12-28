@@ -60,8 +60,9 @@ What's actually automatic vs. what you (or your agent) still have to do:
 - **Automatic:** a `SessionStart` hook briefs your agent with open tasks and a pointer to
   `index.md`, before anyone's typed anything.
 - **Automatic:** `~/.mmm` is snapshotted into its own local git repo (no remote) at every
-  session start and before `pack`/`unpack`, so a page an agent clobbered is one
-  `mmm git checkout -- <file>` away.
+  session start and end and before `pack`/`unpack`, so a page an agent clobbered is one
+  `mmm git checkout -- <file>` away. Each commit names the pages it touched; a session's end
+  commit also carries its date and id, one per session per day.
 - **Prompted, not enforced:** finish a plan-mode task and a `Stop` hook reminds the agent,
   once, to file what it learned — a nudge it can ignore, not a quota.
 - **Automatic:** Claude Code's own auto memory (`~/.claude/projects/<dir>/memory`, normally

@@ -49,10 +49,39 @@ fi
 # rewrote, and a restore point before unpack lays an archive over the store. Fixed identity so
 # a machine with no git user configured still commits.
 store_git() { git -C "$MMM_HOME" -c user.name=mmm -c user.email=mmm@localhost "$@"; }
+# "projects/<key>/log.md" reads as "<key> (log)", so a commit subject says whose pages changed
+changed_summary() {
+  store_git diff --cached --name-only "$@" | awk -F/ '
+    { f = $0; t = "store"
+      if ($1 == "projects" || $1 == "domains") { t = $2; sub("^[^/]*/[^/]*/", "", f) }
+      else if ($1 == "global") { t = $1; sub("^global/", "", f) }
+      sub(/[.]md$/, "", f)
+      if (!(t in files)) order[++n] = t
+      files[t] = files[t] (files[t] == "" ? "" : ", ") f }
+    END { for (i = 1; i <= n; i++) out = out (i > 1 ? "; " : "") order[i] " (" files[order[i]] ")"
+          print (length(out) > 150 ? substr(out, 1, 147) "..." : out) }'
+}
 snapshot() {
   [ -d "$MMM_HOME/.git" ] && command -v git >/dev/null 2>&1 || return 0
   store_git add -A
-  store_git diff --cached --quiet || store_git commit -q -m "$1"
+  store_git diff --cached --quiet && return 0
+  local amend=()
+  # one commit per session per day: fold into the tip, unless a push already recorded it as the merge base
+  if [[ "$1" == *" session "* && "$(store_git log -1 --format=%s)" == "mmm: $1: "* ]] \
+      && [ "$(store_git rev-parse HEAD)" != "$(store_git rev-parse -q --verify mmm-synced || true)" ]; then
+    amend=(--amend --allow-empty)
+  fi
+  store_git commit -q "${amend[@]+"${amend[@]}"}" -m "mmm: $1: $(changed_summary ${amend:+HEAD~1})"
+}
+# for hooks and the MCP server; mid-merge it stays out, or conflict markers would be committed as resolved
+cmd_snapshot() {
+  [ ! -f "$MMM_HOME/.git/MERGE_HEAD" ] || return 0
+  if [ "${1:-}" = --session ]; then
+    local id="${2:-}"
+    snapshot "$(date +%F) session ${id:0:8}"
+  else
+    snapshot "${1:-$(date +%F) between sessions}"
+  fi
 }
 # git is checked per-subcommand like everything else, so no git here just means no history yet
 if [ ! -d "$MMM_HOME/.git" ] && command -v git >/dev/null 2>&1; then
@@ -105,11 +134,12 @@ git_exclude_path() {
   printf '%s/info/exclude' "$common"
 }
 
-# anchored to the root so a nested CLAUDE.md (e.g. a monorepo subpackage's own) stays visible
+# anchored to the root so a nested CLAUDE.md (e.g. a monorepo subpackage's own) stays visible; nested .omc is only runtime state
 ensure_ignored() {
-  local root="$1" path="$2"
+  local root="$1" path="$2" entry="/$2"
+  [ "$path" != .omc ] || entry="$path"
   git -C "$root" check-ignore -q "$path" 2>/dev/null && return 0
-  echo "/$path" >> "$(git_exclude_path "$root")"
+  echo "$entry" >> "$(git_exclude_path "$root")"
   git -C "$root" check-ignore -q "$path"
 }
 
@@ -183,7 +213,8 @@ cmd_forget() {
   need jq
   local key="$1"
   jq -e --arg k "$key" '.projects[$k]' "$REGISTRY" >/dev/null 2>&1 || die "no such registered project: $key"
-  reg_edit --arg k "$key" 'del(.projects[$k])'
+  # the tombstone stops unpack/pull from unioning the key back in; only registering it again clears it
+  reg_edit --arg k "$key" 'del(.projects[$k]) | .forgotten = (.forgotten + [$k] | unique)'
   echo "mmm: forgot '$key' from the registry"
   if [ -d "$MMM_HOME/projects/$key" ]; then
     echo "mmm: NOTE — $MMM_HOME/projects/$key still has its data; delete it yourself if you don't want it"
@@ -519,7 +550,7 @@ cmd_init() {
     # same name, different remote: overwriting would drop the entry's domains and hand this repo the other's wiki
     jq -e --arg k "$key" '.projects[$k]' "$REGISTRY" >/dev/null 2>&1 && die "'$key' is already registered with remote $(jq -r --arg k "$key" '.projects[$k].remote' "$REGISTRY"), not $origin -- if the repo moved, fix its remote in ~/.mmm/registry.json; if it's a different repo, rename its folder"
     echo "mmm: registering new project '$key' (remote $origin)"
-    reg_edit --arg k "$key" --arg r "$origin" --arg p "$path" '.projects[$k] = {remote: $r, pathHint: $p}'
+    reg_edit --arg k "$key" --arg r "$origin" --arg p "$path" '.projects[$k] = {remote: $r, pathHint: $p} | if .forgotten then .forgotten -= [$k] else . end'
   else
     echo "mmm: '$key' already registered (remote $origin) — same project, this is another checkout/worktree of it, sharing its wiki"
   fi
@@ -625,7 +656,10 @@ cmd_init_domain() {
       case "$(basename "$repo")" in .*) continue ;; esac
       local origin; origin=$(git -C "$repo" remote get-url origin 2>/dev/null) || continue
       local ho; ho=$(host_owner "$origin")
-      if printf '%s\n' "$sources" | grep -qxF "$ho"; then
+      # --no-clone is the unpack/pull relink, which must not re-adopt what was forgotten here
+      if [ "$no_clone" = 1 ] && jq -e --arg k "$(basename "$repo")" '.forgotten // [] | index($k)' "$REGISTRY" >/dev/null; then
+        echo "  skipped (forgotten): $repo"
+      elif printf '%s\n' "$sources" | grep -qxF "$ho"; then
         ( cmd_init "$repo" --domain "$d" ) || true
       else
         echo "  skipped (third-party: $ho): $repo"
@@ -846,7 +880,7 @@ cmd_pack() {
           | .projects |= with_entries(.value.domains |= (if . then [.[] | select(. as $x | $doms | index($x) != null)] else . end))
         else . end
       | if $g then .domains = {} else . end
-      | del(.searchRoots, .identity) | .domains |= with_entries(.value |= del(.root, .identity)) | .projects |= with_entries(.value |= del(.pathHint))
+      | del(.searchRoots, .identity, .forgotten, .weekly) | .domains |= with_entries(.value |= del(.root, .identity)) | .projects |= with_entries(.value |= del(.pathHint))
     ' "$REGISTRY" > "$registry_src"
   fi
 
@@ -953,10 +987,10 @@ cmd_unpack() {
   # projects the archive doesn't know about, so merge it (archive wins per key) instead
   local before; before=$(cat "$REGISTRY")
   7z x -aoa ${MMM_PASSWORD:+-p"$MMM_PASSWORD"} "$archive" -o"$into"
-  reg_edit --argjson old "$before" '{searchRoots: (($old.searchRoots // []) + (.searchRoots // []) | unique),
+  reg_edit --argjson old "$before" '(del(.forgotten) + $old) + {searchRoots: (($old.searchRoots // []) + (.searchRoots // []) | unique),
       domains: (($old.domains // {}) * (.domains // {})),
       identity: (($old.identity // {}) + (.identity // {})),
-      projects: (($old.projects // {}) + (.projects // {}))}'
+      projects: (($old.projects // {}) + ((.projects // {}) | del(.[$old.forgotten[]?])))}'
   echo "mmm: unpacked into $into"
   if [ -n "$(store_git status --porcelain)" ]; then
     echo "mmm: the archive changed these files (review with 'mmm git diff', undo one with 'mmm git checkout -- <file>'):"
@@ -1196,10 +1230,10 @@ cmd_pull() {
   fi
   # advanced even on conflicts: the merge commit made on resolution has this commit as a parent
   store_git branch -f mmm-synced "$commit"
-  reg_edit --slurpfile arch "$x/registry.json" '($arch[0] | .domains = ((.domains // {}) | with_entries(.value |= del(.root)))) as $a | {searchRoots: (.searchRoots // []),
+  reg_edit --slurpfile arch "$x/registry.json" '($arch[0] | del(.forgotten) | .domains = ((.domains // {}) | with_entries(.value |= del(.root)))) as $a | .forgotten as $gone | $a + . + {searchRoots: (.searchRoots // []),
       domains: (($a.domains // {}) * (.domains // {})),
       identity: (($a.identity // {}) + (.identity // {})),
-      projects: (($a.projects // {}) + (.projects // {}))}' || die "could not merge the archive's registry into $REGISTRY"
+      projects: ((($a.projects // {}) | del(.[$gone[]?])) + (.projects // {}))}' || die "could not merge the archive's registry into $REGISTRY"
   rm -rf "$x" "$idx"
   link_all
   if [ "$merged" = 0 ]; then
@@ -1234,7 +1268,7 @@ usage:
   mmm link-copilot                   link the Copilot CLI instructions and ponytail/caveman skills (if installed)
   mmm rebalance                      move each project's CLAUDE.md and Claude Code auto memory into the
                                       store, leave symlinks behind (runs automatically before pack)
-  mmm forget <key>                   drop a registered project (fixes a stale/absent entry)
+  mmm forget <key>                   drop a registered project; unpack/pull won't bring it back, init does
   mmm pack [--global | --project k1,k2] [--domain d1,d2] [--out f] [--no-global]   encrypted archive of ~/.mmm
                                       (--project/--domain leave out global/ and claude/ unless --with-global)
   mmm unpack <archive> [--into dir]  extract an archive, then link global + every project found here
@@ -1248,7 +1282,8 @@ usage:
   mmm tidy [--global|--project k]    interactive claude session: merge duplicates, drop stale facts
   mmm harvest [--since 30d]          backfill: re-run the session-harvest hook over past transcripts
   mmm git <args>                     git inside ~/.mmm (log, diff, checkout) — snapshotted at every
-                                      session start, before pack and before unpack
+                                      session start and end, before pack and before unpack
+  mmm snapshot [--session id|label]  commit the store now (what the hooks run)
 EOF
 }
 
@@ -1283,6 +1318,7 @@ case "$cmd" in
   next) need node git claude; MMM_HOME="$MMM_HOME" node "$MMM_BIN/mmm-next.mjs" "$@" ;;
   import) [ $# -ge 1 ] || die "usage: mmm import <file-or-folder>"; cmd_import "$@" ;;
   git) need git; store_git "$@" ;;
+  snapshot) cmd_snapshot "$@" ;;
   -h|--help|help) usage ;;
   *) usage; die "unknown command: $cmd" ;;
 esac

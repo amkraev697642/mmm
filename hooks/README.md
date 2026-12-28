@@ -16,10 +16,12 @@ for manual setup (no `jq`, or a settings.json install.sh couldn't safely merge i
   count, the current project's open tasks, a pointer to the right `index.md`. You see the open
   tasks too; started in your home folder, you see every project that has some. Also snapshots
   `~/.mmm` into its local git repo first, so every session starts from a restore point.
+  `session-harvest.mjs` commits again at session end, under the session's date and id.
 - **`wiki-recall.mjs`** (`PostToolUse`, matcher `Read|Edit|Write|MultiEdit`) — when a touched
   file matches a page's `applies_to:` globs or is cited in its `sources:`, injects a one-line
   pointer to that page. Each page at most once per session. A newly written source file (tests
-  aside) also gets asked what it reuses, so a copy is noticed while it is still one file.
+  aside) also gets asked what it reuses, also when a shell command wrote it (a second
+  registration under `Bash`), so a copy is noticed while it is still one file.
 - **`session-harvest.mjs`** (`SessionEnd`, matcher `*`) — one `claude -p --model haiku` call
   (in a detached child, so it never blocks session exit) pulls durable findings and
   judgment calls into the project's `log.md` (nothing for an unregistered directory) and reusable shell tricks into `global/terminal-fu/log.md`. Skips short
@@ -36,7 +38,8 @@ Manual registration — add to `~/.claude/settings.json`'s `hooks` key:
     ],
     "PostToolUse": [
       {"matcher": "ExitPlanMode", "hooks": [{"type": "command", "command": "node ~/.claude/hooks/plan-tax-mark.mjs"}]},
-      {"matcher": "Read|Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "node ~/.claude/hooks/wiki-recall.mjs"}]}
+      {"matcher": "Read|Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "node ~/.claude/hooks/wiki-recall.mjs"}]},
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "node ~/.claude/hooks/wiki-recall.mjs"}]}
     ],
     "Stop": [
       {"matcher": "*", "hooks": [{"type": "command", "command": "node ~/.claude/hooks/plan-tax-collect.mjs"}]}

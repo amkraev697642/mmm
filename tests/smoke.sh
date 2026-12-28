@@ -9,7 +9,7 @@ MMM="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/mmm"
 # init refuses to register a repo under $TMPDIR (looks ephemeral), so the fake HOME must sit
 # outside the TMPDIR mmm sees, even though both live under the real tmp dir
 export HOME="$T/home" TMPDIR="$T/tmp"
-unset MMM_HOME
+unset MMM_HOME MMM_UNATTENDED  # an unattended caller would change what the guard refuses
 mkdir -p "$HOME" "$TMPDIR"
 
 # a PATH with rsync, 7z and claude hidden: proves the commands that don't use them no longer
@@ -54,6 +54,7 @@ if command -v rsync >/dev/null 2>&1; then
   [ -f "$store/old-note.md" ] || fail "existing wiki content not adopted into the store"
   [ -L "$proj/CLAUDE.md" ] && [ -f "$store/CLAUDE.md" ] || fail "CLAUDE.md not moved into the store"
   { git -C "$proj" check-ignore -q .omc && git -C "$proj" check-ignore -q CLAUDE.md; } || fail ".omc/CLAUDE.md not git-ignored"
+  git -C "$proj" check-ignore -q sub/.omc || fail "nested .omc not git-ignored"
   ok "init <repo> adopts the existing wiki and CLAUDE.md, git-ignores both"
   printf '# Wiki Index\n\n- [[old-note]]\n' >> "$store/index.md"
 else
@@ -89,6 +90,12 @@ ok "q finds a page without rsync/7z/claude on PATH"
 nodeps q "lives zebracorn" >"$T/q.out" 2>"$T/q.err" || fail "phrase fallback exited non-zero"
 grep -q "smoke-page" "$T/q.out" && grep -q "no exact phrase match" "$T/q.err" || fail "phrase fallback did not find the page"
 ok "q retries an unmatched phrase as separate words"
+
+# a sends whole pages, not only the matching lines: the stub echoes back what claude was given
+mkdir -p "$T/echo"; printf '#!/bin/sh\ncat\n' > "$T/echo/claude"; chmod +x "$T/echo/claude"
+PATH="$T/echo:$T/nodeps" "$MMM" a "where does the zebracorn live" >"$T/a.out" || fail "a exited non-zero"
+grep -q "category: test" "$T/a.out" || fail "a did not send the whole page: $(cat "$T/a.out")"
+ok "a sends whole pages to the model"
 
 # doctor warns on two pages sharing a name
 mkdir -p "$global/sub"; cp "$global/smoke-page.md" "$global/sub/smoke-page.md"
@@ -270,6 +277,16 @@ l7"; printf '\n- [[one]]\n'; } > "$T/a/.mmm/global/one.md"
   [ "$(grep -c "'proj' already registered" "$T/sync.out")" = 1 ] || { cat "$T/sync.out"; fail "a domain-adopted project should be initialised once per pull"; }
   ok "pull initialises a domain-adopted project once, not again in the project loop"
 
+  # the archive and the domain root both still offer a forgotten project; only an explicit init brings it back
+  mB push >"$T/sync.out" 2>&1 || { cat "$T/sync.out"; fail "B push with a project"; }
+  mB forget proj >/dev/null
+  mB pull >"$T/sync.out" 2>&1 || { cat "$T/sync.out"; fail "B pull after forget"; }
+  jq -e '(.projects | has("proj") | not) and .forgotten == ["proj"]' "$T/b/.mmm/registry.json" >/dev/null || fail "pull brought back a forgotten project"
+  mB init "$vroot/proj" >"$T/sync.out" 2>&1 || { cat "$T/sync.out"; fail "init of a forgotten project"; }
+  jq -e '.projects.proj and .forgotten == []' "$T/b/.mmm/registry.json" >/dev/null || fail "init did not clear the tombstone"
+  mA pull >"$T/sync.out" 2>&1 || { cat "$T/sync.out"; fail "A pull after forget"; }
+  ok "a forgotten project stays forgotten after pull until init registers it again"
+
   # a same-line conflict leaves markers, fails doctor and blocks push
   sed -i.bak 's/^l4$/l4-from-a/' "$T/a/.mmm/global/one.md"; rm "$T/a/.mmm/global/one.md.bak"
   sed -i.bak 's/^l4$/l4-from-b/' "$T/b/.mmm/global/one.md"; rm "$T/b/.mmm/global/one.md.bak"
@@ -404,6 +421,26 @@ if command -v node >/dev/null 2>&1; then
   echo '{}' | HOME="$H" MMM_HARVESTING=1 node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs" >/dev/null
   ! git -C "$H/.mmm" rev-parse -q --verify HEAD >/dev/null || fail "a harvest session committed the store"
   ok "a harvest session does not commit the store"
+
+  subject() { git -C "$H/.mmm" log -1 --format=%s; }
+  commits() { git -C "$H/.mmm" rev-list --count HEAD; }
+  snap() { MMM_HOME="$H/.mmm" "$MMM" snapshot "$@" >/dev/null; }
+  echo '{}' | HOME="$H" node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs" >/dev/null
+  subject | grep -q "between sessions: .*a (" || fail "session start commit does not say what changed: $(subject)"
+  n=$(commits)
+  echo one > "$H/.mmm/projects/a/one.md"; snap --session abcdef123456
+  echo two > "$H/.mmm/projects/b/two.md"; snap --session abcdef123456
+  [ "$(commits)" = $((n + 1)) ] || fail "one session made more than one commit in a day"
+  subject | grep -qE "^mmm: [0-9-]{10} session abcdef12: a \(one\); b \(two\)$" || fail "session commit subject: $(subject)"
+  git -C "$H/.mmm" branch mmm-synced
+  echo three > "$H/.mmm/projects/a/three.md"; snap --session abcdef123456
+  [ "$(commits)" = $((n + 2)) ] || fail "a commit already pushed was rewritten"
+  echo '{"type":"user","message":{"content":"short"}}' > "$H/fedcba98.jsonl"
+  echo four > "$H/.mmm/projects/a/four.md"
+  echo "{\"transcript_path\":\"$H/fedcba98.jsonl\"}" | HOME="$H" node "${MMM%/bin/mmm}/hooks/session-harvest.mjs" >/dev/null
+  for _ in $(seq 50); do subject | grep -q "session fedcba98" && break; sleep 0.2; done
+  subject | grep -q "session fedcba98: a (four)" || fail "session end did not commit the store: $(subject)"
+  ok "the store is committed once per session per day, saying what changed"
 fi
 
 if command -v git >/dev/null 2>&1; then
@@ -468,14 +505,15 @@ if command -v node >/dev/null 2>&1; then
   N="$T/n"; S="$N/.mmm"; mkdir -p "$S/projects/app" "$S/projects/secret" "$N/bin" "$N/src"
   for p in app secret; do
     git init -q "$N/src/$p"; git -C "$N/src/$p" remote add origin "https://example.invalid/o/$p"
-    git -C "$N/src/$p" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m first
+    echo old > "$N/src/$p/pubspec.lock"; git -C "$N/src/$p" add pubspec.lock
+    git -C "$N/src/$p" -c user.name=t -c user.email=t@example.invalid commit -q -m first
     printf -- '## To Implement\n- [ ] first thing\n- [ ] second thing\n## To Test\n- [ ] on a phone\n' > "$S/projects/$p/tasks.md"
   done
-  printf '{"projects":{"app":{"remote":"https://example.invalid/o/app","verify":"echo Tests run: 1"},"secret":{"remote":"https://example.invalid/o/secret","domains":["closed"]}},"weekly":{"excludeDomains":["closed"]}}' > "$S/registry.json"
+  printf '{"projects":{"app":{"remote":"https://example.invalid/o/app","verify":"echo new > pubspec.lock; echo made > verify.out; echo Tests run: 1"},"secret":{"remote":"https://example.invalid/o/secret","domains":["closed"]}},"weekly":{"excludeDomains":["closed"]}}' > "$S/registry.json"
   cat > "$N/bin/claude" <<'STUB'
 #!/bin/sh
 case "$*" in
-  *--permission-mode*) env > "$HOME/run.env"; echo "$*" > "$HOME/run.prompt"; echo changed > made.txt; echo "did it" ;;
+  *--permission-mode*) env > "$HOME/run.env"; echo "$*" > "$HOME/run.prompt"; echo changed > made.txt; echo new > pubspec.lock; echo "did it" ;;
   *) cat > "$HOME/pick.prompt"; echo '[{"id":"app#1","small":true},{"id":"app#2","provable":true,"small":true,"why":"small"},{"id":"app#9","investigation":true}]' ;;
 esac
 STUB
@@ -487,6 +525,7 @@ STUB
   rm "$N/pick.prompt"; nx "$N/src/app" > "$N/out" || { cat "$N/out"; fail "next run failed"; }
   [ ! -e "$N/pick.prompt" ] || fail "next judged the same tasks twice"
   grep -q "made.txt" "$N/out" && grep -q "did it" "$N"/.mmm-next/app-*.report.md || fail "next lost the changes or the report"
+  ! grep -qE "pubspec.lock|verify.out" "$N/out" && [ "$(git -C "$N"/.mmm-next/app-*/ diff --name-only)" = made.txt ] || fail "the apply diff should hold the new file and nothing baseline verify changed"
   [ ! -e "$N/src/app/made.txt" ] || fail "next changed the real checkout"
   grep -q "second thing" "$N/run.prompt" && grep -q "passed before you started" "$N/run.prompt" || fail "next prompt lacks the task or the baseline"
   grep -q '^MMM_UNATTENDED=1$' "$N/run.env" && ! grep -qE '^(SSH_AUTH_SOCK|GH_TOKEN)=' "$N/run.env" || fail "next leaked credentials into the run"
@@ -502,9 +541,17 @@ STUB
   ok "unattended runs may not install packages or commit"
 fi
 
+# install.sh runs before the clone, so it repeats bin/mmm's command -> formula map
+eval "$(sed -n '/^dep_formula() {$/,/^}$/p' "$MMM")"
+for dep in $(grep -oE '(^|[;{)&|]) *need( [a-z0-9]+)+' "$MMM" | sed 's/.*need //' | tr ' ' '\n' | sort -u); do
+  f="$(sed -nE "s/^row $dep (\"([^\"]*)\"|([^ ]+)) .*/\2\3/p" "${MMM%/bin/mmm}/install.sh")"
+  [ "$f" = "$(dep_formula "$dep")" ] || fail "install.sh formula for $dep is '$f', bin/mmm says '$(dep_formula "$dep")'"
+done
+ok "install.sh and bin/mmm agree on brew formulas"
+
 # the guard refuses writes to a git host and leaves reads alone
 if command -v node >/dev/null 2>&1; then
-  guard() { jq -nc --arg c "$1" '{tool_input:{command:$c}}' | node "${MMM%/bin/mmm}/hooks/git-host-guard.mjs"; }
+  guard() { jq -nc --arg c "$1" '{tool_input:{command:$c}}' | MMM_UNATTENDED= node "${MMM%/bin/mmm}/hooks/git-host-guard.mjs"; }
   while IFS= read -r c; do
     guard "$c" | grep -q '"deny"' || fail "guard let through: $c"
   done <<'CMDS'
@@ -558,6 +605,10 @@ if command -v node >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
   ! recall lib/new_screen.dart update | grep -q 'Reuse:' || fail "reuse question for a rewritten file"
   ! recall notes.md create | grep -q 'Reuse:' || fail "reuse question for a note"
   ! recall test/new_screen_test.dart create | grep -q 'Reuse:' || fail "reuse question for a test"
+  : > "$R/lib/scripted.dart"
+  shell() { printf '{"session_id":"s","tool_name":"Bash","cwd":"%s","tool_input":{"command":"cd %s && python3 gen.py"}}' "$T" "$R" | node "$(dirname "$MMM")/../hooks/wiki-recall.mjs"; }
+  shell | grep -q 'lib/scripted.dart' || fail "no reuse question for a file written by a command"
+  ! shell | grep -q 'Reuse:' || fail "reuse question asked twice for one file"
   ok "a new source file is asked what it reuses"
 fi
 
