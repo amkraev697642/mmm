@@ -18,7 +18,8 @@ for manual setup (no `jq`, or a settings.json install.sh couldn't safely merge i
   `~/.mmm` into its local git repo first, so every session starts from a restore point.
 - **`wiki-recall.mjs`** (`PostToolUse`, matcher `Read|Edit|Write|MultiEdit`) — when a touched
   file matches a page's `applies_to:` globs or is cited in its `sources:`, injects a one-line
-  pointer to that page. Each page at most once per session.
+  pointer to that page. Each page at most once per session. A newly written source file (tests
+  aside) also gets asked what it reuses, so a copy is noticed while it is still one file.
 - **`session-harvest.mjs`** (`SessionEnd`, matcher `*`) — one `claude -p --model haiku` call
   (in a detached child, so it never blocks session exit) pulls durable findings and
   judgment calls into the project's `log.md` (nothing for an unregistered directory) and reusable shell tricks into `global/terminal-fu/log.md`. Skips short

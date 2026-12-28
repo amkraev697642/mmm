@@ -3,6 +3,7 @@
 // will touch, so this points at the page covering a file at the moment it's touched -- a page
 // covers the files matched by its `applies_to:` globs or cited in its `sources:`. One line, only
 // a pointer (never a page body), and each page at most once per session.
+// A new source file also gets asked what it reuses.
 import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
@@ -11,6 +12,8 @@ import { remoteId } from './remote-id.mjs';
 
 const mmmData = join(homedir(), '.mmm');
 const statePath = join(homedir(), '.omc', 'state', 'mmm-recall.json');
+const SOURCE = /\.(dart|[cm]?[jt]sx?|java|kt|swift|m|mm|c|cc|cpp|h|hpp|rs|go|rb|py|sh)$/;
+const TEST = /(^|\/)(tests?|__tests__|integration_test)\/|[._](test|spec)\./;
 
 let input = '';
 process.stdin.on('data', (d) => { input += d; });
@@ -26,11 +29,16 @@ function done(context) {
 
 function run(data) {
   const file = data.tool_input?.file_path;
-  if (!file || !existsSync(mmmData) || file.startsWith(mmmData)) return done();
+  if (!file || file.startsWith(mmmData)) return done();
 
   const root = git('rev-parse --show-toplevel', dirname(file));
   if (!root) return done();
   const rel = relative(root, file);
+  const notes = [];
+  if (data.tool_response?.type === 'create' && SOURCE.test(rel) && !TEST.test(rel)) {
+    notes.push(`[mmm] new file ${rel}: what did you search for to reuse? Say "Reuse: X; extracting: Y", or what you searched. If it imitates an existing file, extract the shared part instead.`);
+  }
+  if (!existsSync(mmmData)) return done(notes.join('\n'));
   const remote = git('remote get-url origin', root);
   const key = projectKey(remote);
 
@@ -52,9 +60,11 @@ function run(data) {
       }
     }
   }
-  if (!hits.length) return done();
-  saveState(state);
-  done(`[mmm] ${rel} is covered by: ${hits.slice(0, 3).join(', ')} -- read it before relying on your own reading of the code.`);
+  if (hits.length) {
+    saveState(state);
+    notes.push(`[mmm] ${rel} is covered by: ${hits.slice(0, 3).join(', ')} -- read it before relying on your own reading of the code.`);
+  }
+  done(notes.join('\n'));
 }
 
 function git(args, cwd) {

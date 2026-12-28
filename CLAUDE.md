@@ -56,7 +56,7 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
     project's open tasks, pointer to the relevant `index.md`; open tasks also go to the user
     (`systemMessage`), and in `$HOME` an overview across projects.
   - `wiki-recall.mjs` (`PostToolUse`, matcher `Read|Edit|Write|MultiEdit`) — one-line pointer
-    to a page whose `applies_to:` globs or `sources:` match the touched file, once per session.
+    to a page whose `applies_to:` globs or `sources:` match the touched file, once per session; a new source file is also asked what it reuses.
   - `plan-tax-mark.mjs` (`PostToolUse`, matcher `ExitPlanMode`) — marks that a plan-mode task
     just got approved (knowledge debt).
   - `plan-tax-collect.mjs` (`Stop`) — nags once if nothing under `~/.mmm` changed since the

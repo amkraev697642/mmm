@@ -548,4 +548,17 @@ CMDS
   ok "guard refuses git host writes and allows reads"
 fi
 
+if command -v node >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+  R="$T/reuse-repo"
+  git init -q "$R"
+  mkdir -p "$R/lib" "$R/test"
+  R=$(cd "$R" && pwd -P)   # git answers with the resolved path
+  recall() { printf '{"session_id":"s","tool_name":"Write","tool_input":{"file_path":"%s"},"tool_response":{"type":"%s"}}' "$R/$1" "$2" | node "$(dirname "$MMM")/../hooks/wiki-recall.mjs"; }
+  recall lib/new_screen.dart create | grep -q 'Reuse:' || fail "no reuse question for a new source file"
+  ! recall lib/new_screen.dart update | grep -q 'Reuse:' || fail "reuse question for a rewritten file"
+  ! recall notes.md create | grep -q 'Reuse:' || fail "reuse question for a note"
+  ! recall test/new_screen_test.dart create | grep -q 'Reuse:' || fail "reuse question for a test"
+  ok "a new source file is asked what it reuses"
+fi
+
 echo "smoke: all $pass checks passed"
