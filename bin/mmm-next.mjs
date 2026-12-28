@@ -13,7 +13,7 @@ const HOME = homedir();
 const DATA = process.env.MMM_HOME || join(HOME, '.mmm');
 const RUNS = join(HOME, '.mmm-next');
 const MMM = fileURLToPath(new URL('mmm', import.meta.url));
-const TURNS = 20;
+const TURNS = 10;
 
 const die = (msg) => { console.error(`mmm next: ${msg}`); process.exit(1); };
 const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return ''; } };
@@ -82,6 +82,7 @@ console.log(`mmm next: working in ${tree}\nmmm next: report goes to ${log}`);
 const result = spawnSync('claude', ['-p', prompt, '--permission-mode', 'auto'], { cwd: tree, env, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] });
 writeFileSync(log, `# ${key}: ${task}\n\n${result.stdout || '(no output)'}\n`);
 console.log(result.stdout || '');
+git(tree, 'add', '-N', '.'); // intent-to-add, or the review and apply diffs below leave out new files
 const changed = git(tree, 'status', '--short');
 console.log(`mmm next: ${result.status === 0 ? 'finished' : `claude exited ${result.status}`}
 mmm next: report ${log}
