@@ -56,6 +56,7 @@ row rg ripgrep req ""
 row 7z p7zip opt "mmm pack/unpack"
 row claude "--cask claude-code" opt "Claude Code"
 row copilot "--cask copilot-cli" opt "GitHub Copilot CLI"
+row km lnds/kimun/kimun opt "code score in verify and doctor"
 # Optional: the plugins this tool's own conventions lean on stylistically. Not a dependency --
 # mmm works without them -- and Claude Code only (Cursor has no marketplace equivalent).
 row oh-my-claudecode "" plugin "the wiki mmm sits on" Yeachan-Heo/oh-my-claudecode oh-my-claudecode@omc

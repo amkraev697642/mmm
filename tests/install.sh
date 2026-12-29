@@ -45,8 +45,8 @@ check "says Homebrew is required" 'grep -q "Homebrew required" "$T/h0/out"'
 check "nothing cloned" '[ ! -e "$T/h0/mmm" ]'
 
 echo "-- keyboard: Required rows stay ticked; a plugin whose dep is unticked is skipped --"
-# rows: 1 git 2 jq 3 node 4 python3 5 rsync 6 rg 7 7z 8 claude 9 copilot 10 oh-my-claudecode 11 ponytail 12 caveman
-feed_keys() { S 1; printf '\n'; S 1; printf 'j '; S .5; printf 'j '; S .5; printf 'jjjjj '; S .5; printf 'jj '; S .5; printf 'kk '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
+# rows: 1 git 2 jq 3 node 4 python3 5 rsync 6 rg 7 7z 8 claude 9 copilot 10 km 11 oh-my-claudecode 12 ponytail 13 caveman
+feed_keys() { S 1; printf '\n'; S 1; printf 'j '; S .5; printf 'j '; S .5; printf 'jjjjj '; S .5; printf 'jjj '; S .5; printf 'kkk '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
 run h1 nodeps feed_keys
 check "space on jq/node can't untick them" 'grep -qx "brew install jq node" "$T/h1/brew.log"'
 check "unticked claude not installed" '! grep -q "cask" "$T/h1/brew.log"'
@@ -55,8 +55,8 @@ check "plugins drawn dim before deps are chosen" 'grep -aqF "$(printf "\033[2m")
 check "cloned" '[ -x "$T/h1/mmm/bin/mmm" ]'
 
 echo "-- mouse: click a dim plugin (no-op), claude, the plugin; keys for another --"
-# screen lines: title 1, Required 3, rows 4-9, Optional 11, 7z 12, claude 13, copilot 14, Plugins 16, omc 17
-feed_mouse() { S 1; printf '\n'; S 1; printf '\033[<0;5;17M\033[<0;5;17m'; S .5; printf '\033[<0;5;13M\033[<0;5;13m'; S .5; printf '\033[<0;5;14M\033[<0;5;14m'; S .5; printf '\033[<0;5;17M\033[<0;5;17m'; S .5; printf 'jj '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
+# screen lines: title 1, Required 3, rows 4-9, Optional 11, 7z 12, claude 13, copilot 14, km 15, Plugins 17, omc 18
+feed_mouse() { S 1; printf '\n'; S 1; printf '\033[<0;5;18M\033[<0;5;17m'; S .5; printf '\033[<0;5;13M\033[<0;5;13m'; S .5; printf '\033[<0;5;14M\033[<0;5;14m'; S .5; printf '\033[<0;5;18M\033[<0;5;17m'; S .5; printf 'jj '; S .5; printf '\n'; S 3; printf 'n\n'; S 3; }
 run h2 nodeps feed_mouse
 check "brew gets missing jq + node in one call" 'grep -qx "brew install jq node" "$T/h2/brew.log"'
 check "click selected claude and copilot, one cask call" 'grep -qx "brew install --cask claude-code copilot-cli" "$T/h2/brew.log"'

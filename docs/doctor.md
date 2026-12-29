@@ -16,6 +16,7 @@ read-only reporting. `mmm pack` runs it first and refuses to produce an archive 
 | `.omc` is git-ignored per registered project — **auto-repairs** via `.git/info/exclude` | Touch project git in any other way |
 | Symlink health per project (linked / dangling / unexpected target / not-yet-initialized) — **dangling or unexpected now fails doctor**, not just prints a note | Verify the archive itself, its encryption, or a real round-trip |
 | Greps `*.json` for the keywords `ticket=`, `token=`, `secret`, `password`, and `*.md`/`*.json` for credential *shapes*: AWS/GitHub/GitLab/Google/Slack/Anthropic/OpenAI key prefixes, PEM private-key headers, JWTs | **Detect every secret.** No entropy check, so a bare random string with no known prefix still slips through |
+| Files that scored worse since the branch left the default branch, for projects with `mmm score --set '<paths>'` — `WARN`, one line per file; one `SKIP` line without `km` | Grade a project: a project-wide average hides a file that got worse |
 | Index completeness for **top-level** pages in each tier's `index.md` | Check pages inside subdirectories (`tech/`, `decisions/`, …) — an orphaned page one level deep prints a `WARN`, not a failure, and doesn't fail the run either |
 | Confirms `ponytail`/`caveman` are `true` in a staged `claude/settings.json` | Confirm anything about a `claude/` subset that hasn't been staged yet (prints `SKIP`) |
 

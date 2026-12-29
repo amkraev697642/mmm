@@ -35,6 +35,8 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   that runs `mmm identity`. Scoped packs strip it so a recipient never inherits your email.
   `verify` runs the project's `registry.json` `verify` command (`none` = no tests; a run with zero
   tests fails); `init` asks for it, `doctor` warns when it is missing.
+  `score` (`check_score`, also run by `verify` and `doctor`, warns only) compares the project's `registry.json`
+  `score` paths with the merge base of `origin/HEAD` through the optional `km`; git holds the old code, so no value is saved.
 - **`bin/mmm-weekly.mjs`** (`mmm weekly`) — report only: budget, scored open tasks, goals and an
   upstream review, configured by `registry.json` `weekly`; `--install` adds a launchd job.
 - **`bin/mmm-next.mjs`** (`mmm next`) — picks a project's best open task and runs `claude -p "/goal …"`

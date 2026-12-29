@@ -464,6 +464,20 @@ if command -v git >/dev/null 2>&1; then
   done
   v --set none "$r" >/dev/null; ! v "$r" >/dev/null || fail "verify claimed success for a project with no tests"
   ok "verify detects the command, and fails on errors and on runs with no tests"
+
+  mkdir -p "$V/bin"; km() { printf '#!/bin/sh\necho "$*" >> "%s/km.args"\n%s\n' "$V" "$1" > "$V/bin/km"; chmod +x "$V/bin/km"; }
+  s() { MMM_HOME="$V/store" PATH="$V/bin:$PATH" "$MMM" "$@"; }
+  git -C "$r" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m first
+  git -C "$r" update-ref refs/remotes/origin/HEAD HEAD
+  km 'echo "error: quality gate failed:" >&2; echo "  lib/a.dart dropped 90 -> 70" >&2; exit 1'
+  [ -z "$(s score "$r")" ] && [ ! -e "$V/km.args" ] || fail "score ran for a project without paths"
+  s score --set 'lib src' "$r" >/dev/null
+  [ "$(s score "$r" | grep -c '^WARN: npm lib/a.dart dropped 90')" = 2 ] || fail "score did not name the worse file once per path"
+  grep -q "^score src --trend $(git -C "$r" rev-parse HEAD) .*--gate-scope changed" "$V/km.args" || fail "score compared with the wrong commit: $(cat "$V/km.args")"
+  s verify --set 'echo "Tests run: 3"' "$r" >/dev/null; out=$(s verify "$r") && grep -q "^WARN: npm lib/a.dart" <<< "$out" || fail "verify should warn about a worse file and still pass"
+  km 'exit 0'; [ -z "$(s score "$r")" ] || fail "score is not silent when nothing got worse"
+  km 'echo "boom" >&2; exit 2'; grep -q "^SKIP: npm .*boom" <<< "$(s score "$r")" || fail "a broken km should be a SKIP"
+  ok "score warns per worse file, only where paths are set, and never fails verify"
 fi
 
 # weekly: excluded work never reaches the model, upstream changes are reviewed once, the plan offer shows once

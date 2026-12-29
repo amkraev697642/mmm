@@ -2,7 +2,7 @@
 # mmm — canonical wiki store, symlinked into each project's .omc/wiki. See ~/mmm/README.md.
 set -euo pipefail
 
-MMM_VERSION="0.5.0 build 281226"
+MMM_VERSION="0.5.0 build 291226"
 MMM_HOME="${MMM_HOME:-$HOME/.mmm}"  # private data. ~/mmm (no dot) is the tool itself — bin/, README, .git
 MMM_SELF="${BASH_SOURCE[0]}"
 [ -L "$MMM_SELF" ] && MMM_SELF="$(readlink "$MMM_SELF")"  # one hop is all we ever create
@@ -477,9 +477,41 @@ cmd_verify() {
   local rc=0
   (cd "$root" && bash -c "set -o pipefail; $cmd") >"$log" 2>&1 </dev/null || rc=$?
   tail -n 15 "$log"
+  check_score "$key" "$root"
   if [ "$rc" != 0 ]; then echo "mmm verify: FAIL ($key, exit $rc)"; exit 1; fi
   if ran_no_tests "$cmd" "$log"; then echo "mmm verify: FAIL ($key ran no tests)"; exit 1; fi
   echo "mmm verify: PASS ($key)"
+}
+
+# --- score -----------------------------------------------------------------
+# warns about each file that got worse since the branch left the default branch; git holds the old code, so nothing is saved
+check_score() {
+  local key="$1" root="$2" paths p base out rc
+  paths=$(jq -r --arg k "$key" '.projects[$k].score // "none"' "$REGISTRY")
+  [ "$paths" != none ] || return 0
+  command -v km >/dev/null 2>&1 || { echo "SKIP: $key code score needs km -- brew install lnds/kimun/kimun"; return 0; }
+  base=$(git -C "$root" merge-base origin/HEAD HEAD 2>/dev/null) || { echo "SKIP: $key code score has no origin/HEAD to compare with -- git remote set-head origin -a"; return 0; }
+  for p in $paths; do
+    rc=0
+    out=$(cd "$root" && km score "$p" --trend "$base" --fail-if-worse --gate-scope changed --format terse 2>&1 >/dev/null) || rc=$?
+    [ "$rc" != 0 ] || continue
+    if grep -q '^error: quality gate failed' <<< "$out"; then
+      sed -n "s/^  */WARN: $key /p" <<< "$out"
+    else
+      echo "SKIP: $key code score did not run for $p: $(head -1 <<< "$out")"
+    fi
+  done
+}
+
+cmd_score() {
+  need jq git
+  local new="" root key
+  if [ "${1:-}" = --set ]; then [ $# -ge 2 ] || die "usage: mmm score --set '<paths|none>' [path]"; new="$2"; shift 2; fi
+  root=$(git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null) || die "not a git repo: ${1:-.}"
+  key=$(key_for_remote "$(git -C "$root" remote get-url origin 2>/dev/null || true)" || true)
+  [ -n "$key" ] || die "not a registered project -- run 'mmm init $root' first"
+  if [ -n "$new" ]; then reg_edit --arg k "$key" --arg v "$new" '.projects[$k].score = $v'; echo "mmm: $key score = $new"; return 0; fi
+  check_score "$key" "$root"
 }
 
 init_one() {
@@ -771,6 +803,10 @@ cmd_doctor() {
   echo "-- verify commands --"
   for k in $(jq -r '.projects | to_entries[] | select(.value.verify == null and .value.status != "deprecated") | .key' "$REGISTRY"); do
     resolve_path "$k" >/dev/null && echo "WARN: $k has no verify command -- mmm verify --set '<command|none>' <path>"
+  done
+  echo "-- code score --"
+  for k in $(jq -r '.projects | to_entries[] | select((.value.score // "none") != "none") | .key' "$REGISTRY"); do
+    path=$(resolve_path "$k") && check_score "$k" "$path"
   done
   echo "-- symlink health --"
   cmd_status
@@ -1264,6 +1300,7 @@ usage:
   mmm next [path] [--pick|--task n]   pick the best open task and run it unattended in a worktree (no commit, no push)
   mmm weekly [--dry-run|--install]    budget, scored tasks, goals and upstream changes; --install runs it Saturdays
   mmm verify [path]                  run the project's verify command (--set <cmd|none>, --detect)
+  mmm score [path]                   warn about files that got worse on this branch (--set '<paths|none>'; needs km)
   mmm doctor                         full health check (links, index, secrets, git-ignore)
   mmm link-copilot                   link the Copilot CLI instructions and ponytail/caveman skills (if installed)
   mmm rebalance                      move each project's CLAUDE.md and Claude Code auto memory into the
@@ -1309,6 +1346,7 @@ case "$cmd" in
   push) cmd_push "$@" ;;
   pull) cmd_pull "$@" ;;
   verify) cmd_verify "$@" ;;
+  score) cmd_score "$@" ;;
   query|q) cmd_query "$@" ;;
   ask|a) cmd_ask "$@" ;;
   links) cmd_links "$@" ;;
