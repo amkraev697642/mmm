@@ -484,34 +484,46 @@ cmd_verify() {
 }
 
 # --- score -----------------------------------------------------------------
-# warns about each file that got worse since the branch left the default branch; git holds the old code, so nothing is saved
-check_score() {
-  local key="$1" root="$2" paths p base out rc
-  paths=$(jq -r --arg k "$key" '.projects[$k].score // "none"' "$REGISTRY")
-  [ "$paths" != none ] || return 0
-  command -v km >/dev/null 2>&1 || { echo "SKIP: $key code score needs km -- brew install lnds/kimun/kimun"; return 0; }
-  base=$(git -C "$root" merge-base origin/HEAD HEAD 2>/dev/null) || { echo "SKIP: $key code score has no origin/HEAD to compare with -- git remote set-head origin -a"; return 0; }
-  for p in $paths; do
-    rc=0
-    out=$(cd "$root" && km score "$p" --trend "$base" --fail-if-worse --gate-scope changed --format terse 2>&1 >/dev/null) || rc=$?
-    [ "$rc" != 0 ] || continue
-    if grep -q '^error: quality gate failed' <<< "$out"; then
-      sed -n "s/^  */WARN: $key /p" <<< "$out"
-    else
-      echo "SKIP: $key code score did not run for $p: $(head -1 <<< "$out")"
-    fi
+KM_MISSING="needs km -- brew install lnds/kimun/kimun"
+has_km() { command -v km >/dev/null 2>&1; }
+
+project_paths() {
+  local k path paths='{}'
+  for k in $(jq -r '.projects | keys[]' "$REGISTRY"); do
+    path=$(resolve_path "$k") && paths=$(jq --arg k "$k" --arg p "$path" '.[$k] = $p' <<< "$paths")
   done
+  printf '%s\n' "$paths"
+}
+
+run_stats() { MMM_HOME="$MMM_HOME" MMM_PROJECT_PATHS="$1" python3 "$MMM_BIN/mmm-stats.py" "${@:2}"; }
+
+# run_stats for one checkout, which may be a worktree the registry does not know
+run_stats_at() { run_stats "$(jq -n --arg k "$1" --arg p "$2" '{($k): $p}')" "${@:3}"; }
+
+# never fails: a problem in the metrics must not turn a passing verify red
+check_score() {
+  [ "$(jq -r --arg k "$1" '.projects[$k].score // "none"' "$REGISTRY")" != none ] || return 0
+  if has_km; then run_stats_at "$1" "$2" --files "$1" || true; else echo "SKIP: $1 code score $KM_MISSING"; fi
 }
 
 cmd_score() {
   need jq git
-  local new="" root key
-  if [ "${1:-}" = --set ]; then [ $# -ge 2 ] || die "usage: mmm score --set '<paths|none>' [path]"; new="$2"; shift 2; fi
+  local mode="" value="" root key
+  case "${1:-}" in
+    --set|--since) [ $# -ge 2 ] || die "usage: mmm score [--set '<paths|none>' | --since <ref>] [path]"; mode="$1"; value="$2"; shift 2 ;;
+  esac
   root=$(git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null) || die "not a git repo: ${1:-.}"
   key=$(key_for_remote "$(git -C "$root" remote get-url origin 2>/dev/null || true)" || true)
   [ -n "$key" ] || die "not a registered project -- run 'mmm init $root' first"
-  if [ -n "$new" ]; then reg_edit --arg k "$key" --arg v "$new" '.projects[$k].score = $v'; echo "mmm: $key score = $new"; return 0; fi
-  check_score "$key" "$root"
+  if [ "$mode" = --set ]; then reg_edit --arg k "$key" --arg v "$value" '.projects[$k].score = $v'; echo "mmm: $key score = $value"; return 0; fi
+  has_km || { echo "SKIP: $key code score $KM_MISSING"; return 0; }
+  run_stats_at "$key" "$root" --branch "$key" ${value:+"$value"}
+}
+
+cmd_stats() {
+  need jq git
+  has_km || die "stats $KM_MISSING"
+  run_stats "$(project_paths)" "$@"
 }
 
 init_one() {
@@ -592,6 +604,7 @@ cmd_init() {
   link_claude_md "$key" "$path" AGENTS.md
   link_auto_memory "$key" "$path"
   ask_verify "$key" "$path"
+  if has_km && ! jq -e --arg k "$key" '.projects[$k].score' "$REGISTRY" >/dev/null; then run_stats_at "$key" "$path" --set-base "$key" || true; fi
 
   # domain membership: an explicit --domain always joins (and creates the domain if new); with
   # none given, auto-join every existing domain whose sources match this repo's host/owner
@@ -805,17 +818,12 @@ cmd_doctor() {
     resolve_path "$k" >/dev/null && echo "WARN: $k has no verify command -- mmm verify --set '<command|none>' <path>"
   done
   echo "-- code score --"
-  for k in $(jq -r '.projects | to_entries[] | select((.value.score // "none") != "none") | .key' "$REGISTRY"); do
-    path=$(resolve_path "$k") && check_score "$k" "$path"
-  done
+  local paths; paths=$(project_paths)
+  if has_km; then run_stats "$paths" --doctor; else echo "SKIP: code score $KM_MISSING"; fi
   echo "-- symlink health --"
   cmd_status
   [ "$STATUS_ISSUES" -gt 0 ] && fail=1
   echo "-- links / index / size / frontmatter / sources --"
-  local paths='{}'
-  for k in $(jq -r '.projects | keys[]' "$REGISTRY"); do
-    path=$(resolve_path "$k") && paths=$(jq --arg k "$k" --arg p "$path" '.[$k] = $p' <<< "$paths")
-  done
   MMM_PROJECT_PATHS="$paths" MMM_DOCTOR_SCOPE="$scope" python3 "$MMM_BIN/mmm-doctor.py" "$MMM_HOME" || fail=1
   check_install
   echo "-- claude/ subset plugins --"
@@ -1300,7 +1308,9 @@ usage:
   mmm next [path] [--pick|--task n]   pick the best open task and run it unattended in a worktree (no commit, no push)
   mmm weekly [--dry-run|--install]    budget, scored tasks, goals and upstream changes; --install runs it Saturdays
   mmm verify [path]                  run the project's verify command (--set <cmd|none>, --detect)
-  mmm score [path]                   warn about files that got worse on this branch (--set '<paths|none>'; needs km)
+  mmm score [path]                   warn about files that got worse on this branch (--since <ref>, --set '<paths|none>'; needs km)
+  mmm stats [project...]             code metrics of all projects, worst first (--hotspots N, --json; --set-base saves
+                                      the committed code's numbers to compare with; needs km)
   mmm doctor                         full health check (links, index, secrets, git-ignore)
   mmm link-copilot                   link the Copilot CLI instructions and ponytail/caveman skills (if installed)
   mmm rebalance                      move each project's CLAUDE.md and Claude Code auto memory into the
@@ -1347,6 +1357,7 @@ case "$cmd" in
   pull) cmd_pull "$@" ;;
   verify) cmd_verify "$@" ;;
   score) cmd_score "$@" ;;
+  stats) cmd_stats "$@" ;;
   query|q) cmd_query "$@" ;;
   ask|a) cmd_ask "$@" ;;
   links) cmd_links "$@" ;;

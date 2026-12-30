@@ -478,6 +478,60 @@ if command -v git >/dev/null 2>&1; then
   km 'exit 0'; [ -z "$(s score "$r")" ] || fail "score is not silent when nothing got worse"
   km 'echo "boom" >&2; exit 2'; grep -q "^SKIP: npm .*boom" <<< "$(s score "$r")" || fail "a broken km should be a SKIP"
   ok "score warns per worse file, only where paths are set, and never fails verify"
+
+  # a km that measures: the score is the number in src/a.js, a leak is a line with SECRET in deploy.yml
+  cat > "$V/bin/km" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$KM_LOG"
+n=$(cat src/a.js 2>/dev/null || echo 0); leaks=$(grep -c SECRET deploy.yml 2>/dev/null)
+case "$*" in
+  *--trend*) [ -z "$KM_WORSE" ] || { printf 'warning: src: IO error\nerror: quality gate failed:\n  src/a.js dropped 90.00 → 88.00 (-2.0000), below the project score 90\n  src/b.js dropped 90.00 → 60.00 (-30.0000), below the project score 90\n' >&2; exit 1; } ;;
+  score*) echo "{\"score\":$n,\"total_loc\":100}" ;;
+  cogcom*) echo '[{"path":"src/a.js","functions":[{"name":"big","complexity":40},{"name":"small","complexity":2}]}]' ;;
+  dups*) echo '{"metrics":{"duplicated_lines":5,"total_code_lines":100}}' ;;
+  hotspots*) echo '[{"path":"src/a.js","commits":7,"complexity":42,"score":294}]' ;;
+  *--include-tests*) echo '{"totals":{"code":130}}' ;;
+  loc*) echo '{"totals":{"code":100}}' ;;
+  knowledge*) echo '{"contributors":[{"author":"Ann","lines":60,"active":false},{"author":"Ann","lines":10,"active":true},{"author":"Bob","lines":30,"active":false}]}' ;;
+  deps*) echo '{"files":["src/a.js"],"unsupported":[],"cycles":[{"files":["a","b","c"]}]}' ;;
+  "infra smells"*) [ "${leaks:-0}" = 0 ] && echo '[]' || echo "[{\"path\":\"deploy.yml\",\"smells\":[$(yes '{"kind":"hard_coded_secret","detail":"x"}' | head -n "$leaks" | paste -sd, -)]}]" ;;
+  impact*) echo '{"logical_radius":{"missing":[{"path":"src/c.js","triggers":[{"path":"src/a.js"}]}]},"documentation":{"stale":[{"document":"README.md","signal":"referenced","describes":["src/a.js"],"gone":false},{"document":"old.md","signal":"co_changed","describes":["src/a.js"],"gone":false},{"document":"guide.md","signal":"referenced","describes":["src/gone.js"],"gone":true}]}}' ;;
+  *) echo '[]' ;;
+esac
+STUB
+  export KM_LOG="$V/km.args" KM_WORSE=""
+  c() { git -C "$r" add -A && git -C "$r" -c user.name=t -c user.email=t@example.invalid commit -q -m "$1"; }
+  reg() { jq -r "$1" "$V/store/registry.json"; }
+  mkdir -p "$r/src"; echo 80 > "$r/src/a.js"; echo x > "$r/src/gone.js"; echo 'password: SECRET-one' > "$r/deploy.yml"; c code
+  jq --arg r "$r" '.projects.npm.pathHint = $r | del(.projects.npm.score) | .projects.empty = {remote: "https://example.invalid/o/empty", score: "none"}' "$V/store/registry.json" > "$V/reg" && mv "$V/reg" "$V/store/registry.json"
+  echo 70 > "$r/src/a.js"
+  s stats --set-base >/dev/null
+  [ "$(reg '.projects.npm | [.score, (.base | .score, .gone, .cycle, .tests, .leaks | floor), .base.commit] | join(" ")')" = "src 80 30 3 30 1 $(git -C "$r" rev-parse --short=9 HEAD)" ] || fail "set-base should find the paths and measure committed code: $(reg .projects.npm)"
+  out=$(s stats); grep -qE '^npm +70(\.0)? \(-10(\.0)?\)' <<< "$out" && ! grep -q '^empty' <<< "$out" || fail "stats lost the row, the change or the skipped project: $out"
+  [ "$(s stats --json npm | jq -r '.[0].hotspots[0].worst.name')" = big ] || fail "stats --json lost the worst function"
+  ! s stats nope 2>/dev/null || fail "stats accepted an unknown project"
+  ok "stats compares every project with the base of its committed code"
+
+  echo 'token: SECRET-two' >> "$r/deploy.yml"; rm "$r/src/gone.js"
+  git -C "$r" update-ref -d refs/remotes/origin/HEAD; : > "$V/km.args"
+  out=$(KM_WORSE=1 s score "$r") || fail "score should not fail on warnings or hints"
+  grep -q "^score src --trend $(git -C "$r" rev-parse HEAD) " "$V/km.args" || fail "score did not fall back to the base commit"
+  grep -q "WARN: npm deploy.yml has a new secret" <<< "$out" && ! grep -q "SECRET" <<< "$out" || fail "score missed the new secret or printed it: $out"
+  [ "$(grep -c '^HINT: npm maybe forgotten: ' <<< "$out")" = 3 ] && grep -q "guide.md names src/gone.js, which is gone" <<< "$out" && ! grep -q "old.md" <<< "$out" || fail "score hints: $out"
+  out=$(KM_WORSE=1 s doctor || true)
+  [ "$(grep -c '^WARN: npm .*got worse' <<< "$out")" = 1 ] && grep -q '^WARN: npm got worse on the branch in 2 place(s), most: src/b.js' <<< "$out" || fail "doctor should print one line per project: $out"
+  grep -q '^WARN: npm has more secrets' <<< "$out" || fail "doctor missed the new secret"
+  c leak; : > "$V/km.args"; s score --since HEAD "$r" >/dev/null; grep -q "^score src --trend $(git -C "$r" rev-parse HEAD) " "$V/km.args" || fail "score ignored --since"
+  ok "score falls back to the base, names new secrets without showing them, and only hints at the rest"
+
+  I="$T/km-init"; git init -q "$I"; git -C "$I" remote add origin https://example.invalid/o/km-init.git; mkdir "$I/src"; echo 90 > "$I/src/a.js"
+  git -C "$I" add -A; git -C "$I" -c user.name=t -c user.email=t@example.invalid commit -q -m first
+  s init "$I" >/dev/null && [ "$(reg '.projects["km-init"] | [.score, (.base.score | floor)] | join(" ")')" = "src 90" ] || fail "init did not set the paths and the base"
+  mkbin nokm km; jq 'del(.projects["km-init"] | .score, .base)' "$V/store/registry.json" > "$V/reg" && mv "$V/reg" "$V/store/registry.json"
+  nk() { MMM_HOME="$V/store" PATH="$T/nokm" "$MMM" "$@"; }
+  nk init "$I" >/dev/null && [ "$(reg '.projects["km-init"].score')" = null ] || fail "init without km changed the project"
+  ! nk stats 2>"$T/err" && grep -q "brew install" "$T/err" || fail "stats without km should say how to install it"
+  ok "init measures a new project when km is there and leaves it alone otherwise"
 fi
 
 # weekly: excluded work never reaches the model, upstream changes are reviewed once, the plan offer shows once
@@ -511,6 +565,15 @@ STUB
   offer() { echo "{\"cwd\":\"$W/app\"}" | HOME="$W" node "${MMM%/bin/mmm}/hooks/wiki-brief.mjs" | jq -r '.systemMessage // ""'; }
   offer | grep -q "plan the week" || fail "the plan offer did not show"
   ! offer | grep -q "plan the week" || fail "the plan offer showed twice"
+  for p in app secret; do
+    git init -q "$W/km-$p"; git -C "$W/km-$p" remote add origin "https://example.invalid/o/$p"; mkdir "$W/km-$p/src"; echo 70 > "$W/km-$p/src/a.js"
+  done
+  cp "$V/bin/km" "$W/bin/km"
+  jq --arg w "$W" '.projects.app += {pathHint: ($w + "/km-app"), score: "src", base: {score: 90, cycle: 1, date: "2026-01-01"}}
+    | .projects.secret += {remote: "https://example.invalid/o/secret", pathHint: ($w + "/km-secret"), score: "src"}' "$S/registry.json" > "$W/reg" && mv "$W/reg" "$S/registry.json"
+  out=$(wk --dry-run)
+  grep -q "^- app: score 70.*was 90 on 2026-01-01" <<< "$out" && grep -q "^- app: largest import cycle 3 files, was 1" <<< "$out" && grep -q "^- app: worst hotspot .src/a.js" <<< "$out" || fail "weekly code section: $out"
+  ! grep -q "^- secret" <<< "$out" || fail "weekly measured an excluded project"
   ok "weekly report leaves excluded work out, reviews upstream once and offers planning once"
 fi
 
@@ -523,7 +586,7 @@ if command -v node >/dev/null 2>&1; then
     git -C "$N/src/$p" -c user.name=t -c user.email=t@example.invalid commit -q -m first
     printf -- '## To Implement\n- [ ] first thing\n- [ ] second thing\n## To Test\n- [ ] on a phone\n' > "$S/projects/$p/tasks.md"
   done
-  printf '{"projects":{"app":{"remote":"https://example.invalid/o/app","verify":"echo new > pubspec.lock; echo made > verify.out; echo Tests run: 1"},"secret":{"remote":"https://example.invalid/o/secret","domains":["closed"]}},"weekly":{"excludeDomains":["closed"]}}' > "$S/registry.json"
+  printf '{"projects":{"app":{"remote":"https://example.invalid/o/app","score":"src","verify":"echo new > pubspec.lock; echo made > verify.out; echo Tests run: 1"},"secret":{"remote":"https://example.invalid/o/secret","domains":["closed"]}},"weekly":{"excludeDomains":["closed"]}}' > "$S/registry.json"
   cat > "$N/bin/claude" <<'STUB'
 #!/bin/sh
 case "$*" in
@@ -531,7 +594,7 @@ case "$*" in
   *) cat > "$HOME/pick.prompt"; echo '[{"id":"app#1","small":true},{"id":"app#2","provable":true,"small":true,"why":"small"},{"id":"app#9","investigation":true}]' ;;
 esac
 STUB
-  chmod +x "$N/bin/claude"
+  chmod +x "$N/bin/claude"; cp "$V/bin/km" "$N/bin/km"; export KM_WORSE=1
   nx() { HOME="$N" MMM_HOME="$S" SSH_AUTH_SOCK=/x GH_TOKEN=x PATH="$N/bin:$PATH" node "${MMM%/bin/mmm}/bin/mmm-next.mjs" "$@"; }
   ! nx "$N/src/secret" >/dev/null 2>&1 || fail "next ran in an excluded project"
   nx "$N/src/app" --pick | grep -q "task 2 (score 2): second thing" && [ ! -e "$N/.mmm-next" ] || fail "--pick should only choose"
@@ -540,6 +603,7 @@ STUB
   [ ! -e "$N/pick.prompt" ] || fail "next judged the same tasks twice"
   grep -q "made.txt" "$N/out" && grep -q "did it" "$N"/.mmm-next/app-*.report.md || fail "next lost the changes or the report"
   ! grep -qE "pubspec.lock|verify.out" "$N/out" && [ "$(git -C "$N"/.mmm-next/app-*/ diff --name-only)" = made.txt ] || fail "the apply diff should hold the new file and nothing baseline verify changed"
+  grep -q "^- WARN: app src/b.js dropped" "$N"/.mmm-next/app-*.report.md || fail "next report lacks the files that got worse"
   [ ! -e "$N/src/app/made.txt" ] || fail "next changed the real checkout"
   grep -q "second thing" "$N/run.prompt" && grep -q "passed before you started" "$N/run.prompt" || fail "next prompt lacks the task or the baseline"
   grep -q '^MMM_UNATTENDED=1$' "$N/run.env" && ! grep -qE '^(SSH_AUTH_SOCK|GH_TOKEN)=' "$N/run.env" || fail "next leaked credentials into the run"

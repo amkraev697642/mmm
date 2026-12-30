@@ -122,45 +122,43 @@ function redact(s) {
 // keep only user prompts + assistant text (drop tool payloads) for the findings prompt; Bash
 // tool_use calls and fenced shell blocks in assistant text are pulled separately for terminal-fu
 function parseTranscript(lines) {
-  const textParts = [];
-  const bashCandidates = [];
-  const seen = new Set();
-  let firstPrompt = '';
-  let sessionCwd = '';
-
-  const addCandidate = (command, description) => {
-    const key = command.trim().replace(/\s+/g, ' ');
-    if (!key || seen.has(key) || isTrivial(key)) return;
-    seen.add(key);
-    bashCandidates.push({ command: command.trim(), description: description || '' });
+  const entries = lines.flatMap(parseLine);
+  const blocks = entries.flatMap(contentBlocks);
+  const texts = blocks.filter((b) => b.type === 'text' && b.text);
+  const prompts = texts.filter((b) => b.role === 'user' && !b.isMeta && !b.text.startsWith('<'));
+  const text = texts.map((b) => `${b.role.toUpperCase()}: ${b.text}`).join('\n').replace(/<private>[\s\S]*?<\/private>/g, '');
+  return {
+    text: Buffer.from(text, 'utf8').subarray(-TAIL_BYTES).toString('utf8'),
+    bashCandidates: tricksIn(blocks.filter((b) => b.role === 'assistant').flatMap(shellCommands)),
+    firstPrompt: prompts.map((b) => b.text.split('\n')[0]).find(Boolean) ?? '',
+    sessionCwd: entries.map((e) => e.cwd).find(Boolean) ?? '',
   };
+}
 
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let entry;
-    try { entry = JSON.parse(line); } catch { continue; }
-    sessionCwd ||= entry.cwd || '';
-    const role = entry.type;
-    if (role !== 'user' && role !== 'assistant') continue;
-    const content = entry.message?.content;
-    const blocks = Array.isArray(content) ? content : (typeof content === 'string' ? [{ type: 'text', text: content }] : []);
-    for (const block of blocks) {
-      if (block.type === 'text' && block.text) {
-        if (role === 'user' && !firstPrompt && !entry.isMeta && !block.text.startsWith('<')) firstPrompt = block.text.split('\n')[0];
-        textParts.push(`${role === 'user' ? 'USER' : 'ASSISTANT'}: ${block.text}`);
-        if (role === 'assistant') {
-          for (const m of block.text.matchAll(/```(?:bash|sh|zsh)\n([\s\S]*?)```/g)) addCandidate(m[1], '');
-        }
-      } else if (role === 'assistant' && block.type === 'tool_use' && block.name === 'Bash' && block.input?.command) {
-        addCandidate(block.input.command, block.input.description);
-      }
-    }
+function parseLine(line) {
+  try { return [JSON.parse(line)]; } catch { return []; }
+}
+
+function contentBlocks({ type: role, isMeta, message }) {
+  if (role !== 'user' && role !== 'assistant') return [];
+  const content = message?.content;
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+  return Array.isArray(blocks) ? blocks.map((b) => ({ ...b, role, isMeta })) : [];
+}
+
+function shellCommands({ type, text, name, input }) {
+  if (type === 'text') return [...(text || '').matchAll(/```(?:bash|sh|zsh)\n([\s\S]*?)```/g)].map((m) => ({ command: m[1] }));
+  return type === 'tool_use' && name === 'Bash' && input?.command ? [input] : [];
+}
+
+// each command once, by its text with the whitespace evened out
+function tricksIn(commands) {
+  const byKey = new Map();
+  for (const { command, description } of commands) {
+    const key = command.trim().replace(/\s+/g, ' ');
+    if (key && !isTrivial(key) && !byKey.has(key)) byKey.set(key, { command: command.trim(), description: description || '' });
   }
-
-  let text = textParts.join('\n').replace(/<private>[\s\S]*?<\/private>/g, '');
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.length > TAIL_BYTES) text = buf.subarray(buf.length - TAIL_BYTES).toString('utf8');
-  return { text, bashCandidates, firstPrompt, sessionCwd };
+  return [...byKey.values()];
 }
 
 // bare no-arg commands and status-only git reads aren't tricks -- everything else (including

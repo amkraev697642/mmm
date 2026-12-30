@@ -35,12 +35,17 @@ tools (`jq`, `git`, `rsync`, `rg`, `7z`, `claude`) or language stdlib.
   that runs `mmm identity`. Scoped packs strip it so a recipient never inherits your email.
   `verify` runs the project's `registry.json` `verify` command (`none` = no tests; a run with zero
   tests fails); `init` asks for it, `doctor` warns when it is missing.
-  `score` (`check_score`, also run by `verify` and `doctor`, warns only) compares the project's `registry.json`
-  `score` paths with the merge base of `origin/HEAD` through the optional `km`; git holds the old code, so no value is saved.
-- **`bin/mmm-weekly.mjs`** (`mmm weekly`) — report only: budget, scored open tasks, goals and an
+  `score` and `stats` go through the optional `km` in `bin/mmm-stats.py`; without it they print one line and nothing else changes.
+- **`bin/mmm-stats.py`** — `mmm stats` (all projects, worst first), `mmm score`, and the score lines of `verify` and
+  `doctor`; all warn only. `registry.json` holds each project's code paths (`score`) and `base`, the numbers of the
+  committed code (measured in a shared temporary clone). `init` sets both; after that `base` moves only by
+  `mmm stats --set-base`, so a slow decline shows. `score` compares with the merge base of `origin/HEAD`, else with
+  `base.commit`. The saved count of secrets is called `leaks`, because doctor's keyword scan reads `registry.json`.
+- **`bin/mmm-weekly.mjs`** (`mmm weekly`) — report only: budget, scored open tasks, code metrics, goals and an
   upstream review, configured by `registry.json` `weekly`; `--install` adds a launchd job.
 - **`bin/mmm-next.mjs`** (`mmm next`) — picks a project's best open task and runs `claude -p "/goal …"`
-  in a worktree under `~/.mmm-next`, with no git credentials; leaves an uncommitted diff and a report.
+  in a worktree under `~/.mmm-next`, with no git credentials; leaves an uncommitted diff and a report that
+  lists files that got worse.
 - **`bin/mmm-tasks.mjs`** — the one task picker `weekly` and `next` share: eligible projects, open
   tasks, and the score (the model answers yes/no, code adds the points).
 - **`bin/mmm-query.py`** / **`bin/mmm-doctor.py`** / **`bin/mmm-links.py`** — stdlib-only Python 3 (no pip installs).

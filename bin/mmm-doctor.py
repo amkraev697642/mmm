@@ -103,8 +103,8 @@ def frontmatter(text: str):
     return fields
 
 
-def is_under(path: Path, dirname: str) -> bool:
-    return dirname in path.parts
+def exempt(path: Path, dirnames: set[str]) -> bool:
+    return not dirnames.isdisjoint(path.parts)
 
 
 def tiers(root: Path):
@@ -121,172 +121,136 @@ def tiers(root: Path):
                 yield d.name, d
 
 
+def load_pages(root: Path) -> list[tuple[str, Path]]:
+    return [(tier, f) for tier, d in tiers(root) if d.is_dir() for f in d.rglob("*.md")
+            if f.name not in NOT_PAGES and not exempt(f, NOT_WIKI_DIRS)]
+
+
+def linking(pages):
+    # log.md is a historical record (like plans/) -- a link inside it was true when written,
+    # not a claim the target still exists now
+    return [f for _, f in pages if f.name != "log.md" and not exempt(f, EXEMPT_FROM_LINK_CHECK)]
+
+
+def with_header(pages):
+    return [(tier, f) for tier, f in pages
+            if f.name not in NO_FRONTMATTER_NAMES and not exempt(f, EXEMPT_FROM_FRONTMATTER)]
+
+
+def slug_links(pages, texts):
+    return [(f, slug.strip()) for f in linking(pages) for slug in LINK_RE.findall(texts[f])]
+
+
+def dangling_md_links(pages, texts):
+    return [f"{f}: ({target})" for f in linking(pages) for target in MD_LINK_RE.findall(texts[f])
+            if not target.startswith(("http://", "https://")) and not (f.parent / target).exists()]
+
+
+def dangling_on_receiver(pages, texts, tier_of):
+    shipped = [(tier, f) for tier, f in pages if tier in SHIPPED]
+    slugs = {f.stem for _, f in shipped}
+    lines = [f"{f}: [[{slug}]] lives in '{tier_of[slug]}'" for f, slug in slug_links(shipped, texts)
+             if slug in tier_of and slug not in slugs]
+    return list(dict.fromkeys(lines))
+
+
+def oversized(pages, texts):
+    lengths = [(f, texts[f].count("\n") + 1) for _, f in pages
+               if f.name not in SKIP_NAMES and not exempt(f, EXEMPT_FROM_BUDGET)]
+    return [f"{f}: {n} lines" for f, n in lengths if n > PAGE_BUDGET]
+
+
+def missing_fields(pages, meta):
+    missing = [(f, [k for k in REQUIRED_FIELDS if not (meta[f] or {}).get(k)]) for _, f in pages]
+    return [f"{f}: {', '.join(keys)}" for f, keys in missing if keys]
+
+
+def updated(fm) -> str:
+    m = DATE_RE.search(str((fm or {}).get("updated", "")))
+    return m.group(1) if m else ""
+
+
+def stale(pages, meta, superseded):
+    before = date.today() - timedelta(days=STALE_DAYS)
+    dated = [(f, updated(meta[f])) for _, f in pages if f.stem not in superseded]
+    old = [(f, d) for f, d in dated if d and date.fromisoformat(d) < before]
+    return [f"{f}: updated {d}" for f, d in sorted(old, key=lambda x: x[1])]
+
+
+def duplicates(pages):
+    by_stem: dict[str, list[tuple[str, Path]]] = {}
+    for tier, f in with_header(pages):
+        by_stem.setdefault(f.stem, []).append((tier, f))
+    return [", ".join(str(f) for _, f in same) for same in by_stem.values()
+            if len(same) > 1 and in_scope(same)]
+
+
+def unindexed(root: Path):
+    def index_text(d: Path) -> str:
+        idx = d / "index.md"
+        return idx.read_text(errors="replace") if idx.is_file() else ""
+
+    indexes = [(d, index_text(d)) for _, d in in_scope(tiers(root))]
+    return [str(f) for d, text in indexes for f in d.glob("*.md")
+            if f.name not in SKIP_NAMES | NOT_PAGES and f.stem not in text]
+
+
+def in_scope(tiered):
+    return [(tier, x) for tier, x in tiered if not SCOPE or tier in SCOPE]
+
+
+def report(level: str, lines: list[str], bad: str, good: str = "") -> bool:
+    if lines:
+        print(f"{level}: {bad}", *lines, sep="\n  ")
+    elif good:
+        print(f"PASS: {good}")
+    return level == "FAIL" and bool(lines)
+
+
 def main() -> int:
     root = Path(sys.argv[1])
-    fail = False
-
-    slug_to_path: dict[str, Path] = {}
-    all_pages: list[tuple[str, Path]] = []
-    for tier_name, tier_dir in tiers(root):
-        if not tier_dir.is_dir():
-            continue
-        for f in tier_dir.rglob("*.md"):
-            if f.name in NOT_PAGES or any(is_under(f, d) for d in NOT_WIKI_DIRS):
-                continue
-            slug_to_path[f.stem] = f
-            all_pages.append((tier_name, f))
-
-    texts = {f: f.read_text(errors="replace") for _, f in all_pages}
+    pages = load_pages(root)
+    texts = {f: f.read_text(errors="replace") for _, f in pages}
     meta = {f: frontmatter(t) for f, t in texts.items()}
-    superseded = {f.stem: meta[f]["superseded_by"] for f in meta
-                  if meta[f] and meta[f].get("superseded_by")}
+    tier_of = {f.stem: tier for tier, f in pages}
+    superseded = {f.stem: fm["superseded_by"] for f, fm in meta.items() if fm and fm.get("superseded_by")}
 
-    broken = []
-    dangling_md_links = []
-    oversized = []
-    to_superseded = []
-    missing_fields = []
-    stale = []
-    unsourced = []
-    stale_before = date.today() - timedelta(days=STALE_DAYS)
-    for tier_name, f in all_pages:
-        if SCOPE and tier_name not in SCOPE:
-            continue  # slug_to_path above still covers it, so cross-tier links TO it still resolve
-        text = texts[f]
-        # log.md is a historical record (like plans/) -- a link inside it was true when written,
-        # not a claim the target still exists now
-        if f.name != "log.md" and not any(is_under(f, d) for d in EXEMPT_FROM_LINK_CHECK):
-            for m in LINK_RE.finditer(text):
-                slug = m.group(1).strip()
-                if slug not in slug_to_path:
-                    broken.append((f, slug))
-                elif slug in superseded and f.name not in SKIP_NAMES:
-                    to_superseded.append((f, slug, superseded[slug]))
-            for target in MD_LINK_RE.findall(text):
-                if target.startswith(("http://", "https://")):
-                    continue
-                if not (f.parent / target).exists():
-                    dangling_md_links.append((f, target))
-        if f.name not in SKIP_NAMES and not any(is_under(f, d) for d in EXEMPT_FROM_BUDGET):
-            n = text.count("\n") + 1
-            if n > PAGE_BUDGET:
-                oversized.append((f, n))
-        if f.name not in NO_FRONTMATTER_NAMES and not any(is_under(f, d) for d in EXEMPT_FROM_FRONTMATTER):
-            fm = meta[f]
-            missing = [k for k in REQUIRED_FIELDS if not fm or not fm.get(k)]
-            if missing:
-                missing_fields.append((f, missing))
-            m = DATE_RE.search(str(fm.get("updated", ""))) if fm else None
-            if m and date.fromisoformat(m.group(1)) < stale_before and f.stem not in superseded:
-                stale.append((f, m.group(1)))
-            for problem in check_sources(tier_name, fm, m.group(1) if m else ""):
-                unsourced.append((f, problem))
+    checked = in_scope(pages)
+    headed = with_header(checked)
+    # tier_of covers every tier, so a link out of the scope still resolves
+    links = slug_links(checked, texts)
+    scope_note = f", resolved against the full {len(pages)}-page tree" if SCOPE else ""
 
-    dangling_on_receiver = []
-    if SHIPPED:
-        shipped_slugs = {f.stem for t, f in all_pages if t in SHIPPED}
-        for tier_name, f in all_pages:
-            if tier_name not in SHIPPED or f.name == "log.md" or any(is_under(f, d) for d in EXEMPT_FROM_LINK_CHECK):
-                continue
-            for m in LINK_RE.finditer(texts[f]):
-                slug = m.group(1).strip()
-                if slug in slug_to_path and slug not in shipped_slugs:
-                    dangling_on_receiver.append((f, slug, next(t for t, g in all_pages if g == slug_to_path[slug])))
-
-    checked = [f for t, f in all_pages if not SCOPE or t in SCOPE]
-    if broken:
-        fail = True
-        print("FAIL: broken [[links]]:")
-        for f, slug in broken:
-            print(f"  {f}: [[{slug}]] has no matching page")
-    else:
-        scope_note = f", resolved against the full {len(all_pages)}-page tree" if SCOPE else ""
-        print(f"PASS: all [[links]] resolve ({len(checked)} pages checked{scope_note})")
-
-    if SHIPPED:
-        if dangling_on_receiver:
-            fail = True
-            print("FAIL: [[links]] to pages that are not in this archive (they would dangle for the receiver; --with-global ships global):")
-            for f, slug, tier in dict.fromkeys(dangling_on_receiver):
-                print(f"  {f}: [[{slug}]] lives in '{tier}'")
-        else:
-            print("PASS: every [[link]] in the archive resolves inside the archive")
-
-    if dangling_md_links:
-        fail = True
-        print("FAIL: [text](file.md) link to a file that doesn't exist:")
-        for f, target in dangling_md_links:
-            print(f"  {f}: ({target})")
-    else:
-        print("PASS: every [text](file.md) link resolves to a real file")
-
-    if oversized:
-        fail = True
-        print(f"FAIL: pages over the {PAGE_BUDGET}-line budget:")
-        for f, n in oversized:
-            print(f"  {f}: {n} lines")
-    else:
-        print(f"PASS: no page exceeds {PAGE_BUDGET} lines")
+    failed = [
+        report("FAIL", [f"{f}: [[{slug}]] has no matching page" for f, slug in links if slug not in tier_of],
+               "broken [[links]]:", f"all [[links]] resolve ({len(checked)} pages checked{scope_note})"),
+        bool(SHIPPED) and report("FAIL", dangling_on_receiver(pages, texts, tier_of),
+               "[[links]] to pages that are not in this archive (they would dangle for the receiver; --with-global ships global):",
+               "every [[link]] in the archive resolves inside the archive"),
+        report("FAIL", dangling_md_links(checked, texts),
+               "[text](file.md) link to a file that doesn't exist:", "every [text](file.md) link resolves to a real file"),
+        report("FAIL", oversized(checked, texts),
+               f"pages over the {PAGE_BUDGET}-line budget:", f"no page exceeds {PAGE_BUDGET} lines"),
+    ]
 
     # WARN, not FAIL: these judge upkeep rather than structure, and a store written before the
     # checks existed shouldn't suddenly block pack
-    if missing_fields:
-        print("WARN: pages missing required frontmatter (content-rules.md):")
-        for f, missing in missing_fields:
-            print(f"  {f}: {', '.join(missing)}")
-    else:
-        print("PASS: every page has title/category/tags/updated")
+    report("WARN", missing_fields(headed, meta),
+           "pages missing required frontmatter (content-rules.md):", "every page has title/category/tags/updated")
+    report("WARN", stale(headed, meta, superseded),
+           f"pages not updated in {STALE_DAYS}+ days (MMM_STALE_DAYS) -- still true?", f"no page older than {STALE_DAYS} days")
+    report("WARN", [f"{f}: {problem}" for tier, f in headed for problem in check_sources(tier, meta[f], updated(meta[f]))],
+           "pages whose cited sources moved on (re-check them against the code):",
+           "every cited source still exists and predates its page's update")
+    report("WARN", [f"{f}: [[{slug}]] is superseded by {superseded[slug]}" for f, slug in links
+                    if slug in superseded and f.name not in SKIP_NAMES],
+           "links into superseded pages:")
+    report("WARN", duplicates(pages),
+           "pages sharing a name ([[links]] can only reach one of them):", "page names are unique")
+    report("WARN", unindexed(root),
+           "top-level pages not mentioned in their tier's index.md:", "every top-level page has an index.md mention")
 
-    if stale:
-        print(f"WARN: pages not updated in {STALE_DAYS}+ days (MMM_STALE_DAYS) -- still true?")
-        for f, d in sorted(stale, key=lambda x: x[1]):
-            print(f"  {f}: updated {d}")
-    else:
-        print(f"PASS: no page older than {STALE_DAYS} days")
-
-    if unsourced:
-        print("WARN: pages whose cited sources moved on (re-check them against the code):")
-        for f, problem in unsourced:
-            print(f"  {f}: {problem}")
-    else:
-        print("PASS: every cited source still exists and predates its page's update")
-
-    if to_superseded:
-        print("WARN: links into superseded pages:")
-        for f, slug, repl in to_superseded:
-            print(f"  {f}: [[{slug}]] is superseded by {repl}")
-
-    by_stem: dict[str, list[tuple[str, Path]]] = {}
-    for tier_name, f in all_pages:
-        if f.name not in NO_FRONTMATTER_NAMES and not any(is_under(f, d) for d in EXEMPT_FROM_FRONTMATTER):
-            by_stem.setdefault(f.stem, []).append((tier_name, f))
-    duplicates = [fs for fs in by_stem.values() if len(fs) > 1 and (not SCOPE or any(t in SCOPE for t, _ in fs))]
-    if duplicates:
-        print("WARN: pages sharing a name ([[links]] can only reach one of them):")
-        for fs in duplicates:
-            print(f"  {', '.join(str(f) for _, f in fs)}")
-    else:
-        print("PASS: page names are unique")
-
-    unindexed = []
-    for tier_name, tier_dir in tiers(root):
-        if SCOPE and tier_name not in SCOPE:
-            continue
-        idx = tier_dir / "index.md"
-        idx_text = idx.read_text(errors="replace") if idx.is_file() else ""
-        for f in tier_dir.glob("*.md"):
-            if f.name in SKIP_NAMES or f.name in NOT_PAGES:
-                continue
-            if f.stem not in idx_text:
-                unindexed.append(f)
-    if unindexed:
-        print("WARN: top-level pages not mentioned in their tier's index.md:")
-        for f in unindexed:
-            print(f"  {f}")
-    else:
-        print("PASS: every top-level page has an index.md mention")
-
-    return 1 if fail else 0
+    return 1 if any(failed) else 0
 
 
 if __name__ == "__main__":

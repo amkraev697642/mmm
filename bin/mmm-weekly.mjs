@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, readdirSync, mkdirSync, existsSync, realpa
 import { homedir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { ask, eligible, openTasks, rank } from './mmm-tasks.mjs';
 
 const HOME = homedir();
@@ -82,6 +83,23 @@ async function lastPost({ feed, postEveryDays = 31 }) {
   } catch { return 'Writing: the feed could not be read.'; }
 }
 
+function codeLines({ project, score, cycle, base, hotspots: [hot], stale_docs: docs }) {
+  return [
+    score < base.score && `score ${score}, was ${base.score} on ${base.date}`,
+    cycle > base.cycle && `largest import cycle ${cycle} files, was ${base.cycle}`,
+    hot && `worst hotspot \`${hot.path}\` (${hot.commits} commits in 6 months, complexity ${hot.complexity})`,
+    ...docs.map((d) => `\`${d.path}\` is ${d.days} days and ${d.commits} commits behind its code`),
+  ].filter(Boolean).map((line) => `- ${project}: ${line}`);
+}
+
+function code(keys) {
+  if (!keys.length) return 'No project to measure.';
+  try {
+    const rows = JSON.parse(run(fileURLToPath(new URL('mmm', import.meta.url)), ['stats', '--json', ...keys]));
+    return rows.flatMap(codeLines).join('\n') || 'Nothing to report.';
+  } catch (e) { return `Not measured: ${String(e.stderr || e.message).trim().split('\n')[0]}`; }
+}
+
 // Obsidian opens only paths inside one of its vaults, which may reach the store through symlinks
 function show(file) {
   const inStore = relative(DATA, file);
@@ -126,6 +144,9 @@ ${budgetLine(limits)}
 ${nudge && `\n## Nudge\n${nudge}\n`}
 ## Tasks
 ${picks}
+
+## Code
+${code(listed.map(([key]) => key))}
 
 ## Goals
 ${allGoals.map((g) => `- ${g}`).join('\n') || 'None written down yet.'}

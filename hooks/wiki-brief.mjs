@@ -25,44 +25,50 @@ process.stdin.on('end', () => {
   // mid-task restarts keep the context lines but must not reprint the list or ask what to do
   const resumed = data.source === 'compact' || data.source === 'resume';
 
-  const totalPages = countMdFiles(mmmData);
-  const lines = [`[mmm: ${totalPages} pages at ~/.mmm]`];
-
   const project = resolveProject(cwd, mmmData);
-  const projectKey = project?.key ?? null;
-  let shown = '';
-  if (projectKey) {
-    if (project.status === 'deprecated') lines.push(`${projectKey}: DEPRECATED, see ${project.supersededBy || 'the registry'} -- no new work here`);
-    else if (!project.verify) lines.push(`${projectKey}: no verify command -- ask the user for one (mmm verify --set)`);
-    else if (project.verify !== 'none') lines.push(`${projectKey}: check your work with 'mmm verify'`);
-    const items = openTasks(mmmData, projectKey);
-    if (items.length) {
-      lines.push(`${projectKey}: ${items.length} open task(s)`);
-      shown = [`${projectKey}: ${items.length} open task(s)`, ...items.slice(0, 10).map((t, i) => `  ${i + 1}. ${truncate(t, 90)}`), 'What do you want to do?'].join('\n');
-      for (const t of items.slice(0, 5)) lines.push(`  - ${truncate(t, 90)}`);
-      if (!resumed) lines.push('The user sees this list. If their first message names no task, ask which one before doing anything.');
-    }
-    const noteCount = logEntryCount(join(mmmData, 'projects', projectKey, 'log.md'));
-    if (noteCount) lines.push(`${projectKey}: ${noteCount} session note(s) in log.md — 'mmm tidy'`);
-    if (project.domains.length) {
-      lines.push(`domains: ${project.domains.map((d) => `${d} -> ~/.mmm/domains/${d}/index.md`).join(', ')}`);
-    }
-    const ready = !resumed && plannable(mmmData, projectKey);
-    if (ready) {
-      lines.splice(1, 0, `Web review of ${ready.date} is ready (~/.mmm/${ready.page}): offer to plan this week from it.`);
-      shown = [`Web review of ${ready.date} is ready -- want to plan the week?`, shown].filter(Boolean).join('\n');
-    }
-    lines.push(`See ~/.mmm/projects/${projectKey}/index.md`);
-  } else {
-    lines.push('See ~/.mmm/global/index.md');
-  }
-
-  if (cwd === homedir()) shown = overview(mmmData);
+  const brief = project ? projectBrief(mmmData, project, resumed) : { lines: ['See ~/.mmm/global/index.md'], shown: '' };
+  const lines = [`[mmm: ${countMdFiles(mmmData)} pages at ~/.mmm]`, ...brief.lines];
+  const shown = cwd === homedir() ? overview(mmmData) : brief.shown;
   process.stdout.write(JSON.stringify({
     ...(shown && !resumed && { systemMessage: shown }),
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: lines.slice(0, 10).join('\n') },
   }));
 });
+
+// lines are for the agent, shown is for the user
+function projectBrief(mmmData, project, resumed) {
+  const { key, domains } = project;
+  const items = openTasks(mmmData, key);
+  const notes = logEntryCount(join(mmmData, 'projects', key, 'log.md'));
+  const review = !resumed && plannable(mmmData, key);
+  const lines = [
+    review && `Web review of ${review.date} is ready (~/.mmm/${review.page}): offer to plan this week from it.`,
+    projectState(project),
+    ...taskList(key, items, 5, '-'),
+    items.length && !resumed && 'The user sees this list. If their first message names no task, ask which one before doing anything.',
+    notes && `${key}: ${notes} session note(s) in log.md — 'mmm tidy'`,
+    domains.length && `domains: ${domains.map((d) => `${d} -> ~/.mmm/domains/${d}/index.md`).join(', ')}`,
+    `See ~/.mmm/projects/${key}/index.md`,
+  ];
+  const shown = [
+    review && `Web review of ${review.date} is ready -- want to plan the week?`,
+    ...taskList(key, items, 10),
+    items.length && 'What do you want to do?',
+  ];
+  return { lines: lines.filter(Boolean), shown: shown.filter(Boolean).join('\n') };
+}
+
+function projectState({ key, status, supersededBy, verify }) {
+  if (status === 'deprecated') return `${key}: DEPRECATED, see ${supersededBy || 'the registry'} -- no new work here`;
+  if (!verify) return `${key}: no verify command -- ask the user for one (mmm verify --set)`;
+  return verify === 'none' ? '' : `${key}: check your work with 'mmm verify'`;
+}
+
+// numbered unless given a bullet
+function taskList(key, items, max, bullet) {
+  if (!items.length) return [];
+  return [`${key}: ${items.length} open task(s)`, ...items.slice(0, max).map((t, i) => `  ${bullet || `${i + 1}.`} ${truncate(t, 90)}`)];
+}
 
 // a new upstream review is offered once per project, in the projects it feeds
 function plannable(mmmData, key) {

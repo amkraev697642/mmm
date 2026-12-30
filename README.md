@@ -50,8 +50,10 @@ mmm links some-page         # what links here, what it links to (--orphans: noth
 mmm tidy                    # a claude session that merges duplicates and drops stale facts
 mmm git log --stat          # ~/.mmm is a local git repo: history, diff, undo
 mmm verify                  # run this project's check command (--set "<cmd>" to change it)
-mmm score                   # warn about files that got worse on this branch (--set "<paths>"; optional, needs km)
-mmm weekly                  # report: budget, scored tasks, goals, upstream changes (--install: weekly job)
+mmm score                   # warn about files that got worse on this branch (--since <ref>, --set "<paths>"; optional, needs km)
+mmm stats                   # code metrics of all projects, worst first (name some for details; --hotspots 3;
+                            # --set-base saves today's numbers to compare with; needs km)
+mmm weekly                  # report: budget, scored tasks, code, goals, upstream changes (--install: weekly job)
 mmm next                    # pick the best open task, run it unattended in a separate worktree
                             # (--pick: only choose; --task N: that one). Leaves an uncommitted diff
 ```

@@ -78,12 +78,14 @@ if (hasVerify) {
 const done = `${hasVerify ? '`mmm verify` passes and reports tests run' : 'the change is checked as far as possible without a test suite'}, or the task is investigation only and your final answer settles it, or you reached a decision only the owner can make and stated it; or stop after ${TURNS} turns`;
 const prompt = `/goal Work unattended on this task of project ${key}: "${task}". Done when ${done}.
 ${baseline}
-Rules: change only files in this worktree. Do not commit, push or install packages. Nobody can answer questions. Your final answer is the report: what you did, the evidence, what is left, and any command the owner should run.`;
+Rules: change only files in this worktree. Do not commit, push or install packages. Do not make a file more complex or repeat existing code: files that got worse are listed next to your report. Nobody can answer questions. Your final answer is the report: what you did, the evidence, what is left, and any command the owner should run.`;
 
 console.log(`mmm next: working in ${tree}\nmmm next: report goes to ${log}`);
 const result = spawnSync('claude', ['-p', prompt, '--permission-mode', 'auto'], { cwd: tree, env, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] });
-writeFileSync(log, `# ${key}: ${task}\n\n${result.stdout || '(no output)'}\n`);
-console.log(result.stdout || '');
+const score = spawnSync(MMM, ['score', '--since', 'HEAD', tree], { encoding: 'utf8', env }).stdout.trim();
+const report = `${result.stdout || '(no output)'}\n${score && `\n## Code score\n${score.replace(/^/gm, '- ')}\n`}`;
+writeFileSync(log, `# ${key}: ${task}\n\n${report}`);
+console.log(report);
 git(tree, 'add', '-N', '.'); // intent-to-add, or the review and apply diffs below leave out new files
 const changed = git(tree, 'status', '--short').split('\n').filter((l) => !/^[AMD]  /.test(l)).join('\n');
 console.log(`mmm next: ${result.status === 0 ? 'finished' : `claude exited ${result.status}`}
